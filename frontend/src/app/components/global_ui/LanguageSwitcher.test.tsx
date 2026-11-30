@@ -65,11 +65,11 @@ describe("LanguageSwitcher locale persistence (#2134)", () => {
     expect(screen.getByRole("combobox", { name: "Language" })).toHaveProperty("value", "en");
   });
 
-  it("keeps the active locale selected until navigation updates it", () => {
+  it("keeps the selected option while navigation is pending", () => {
     render(<LanguageSwitcher />);
     selectLanguage("es");
     expect(mockReplace).toHaveBeenCalledWith("/es/dashboard");
-    expect(screen.getByRole("combobox", { name: "Language" })).toHaveProperty("value", "en");
+    expect(screen.getByRole("combobox", { name: "Language" })).toHaveProperty("value", "es");
   });
 
   it("reflects the active locale after navigation updates the provider", () => {
