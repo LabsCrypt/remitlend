@@ -62,14 +62,14 @@ describe("LanguageSwitcher locale persistence (#2134)", () => {
     render(<LanguageSwitcher />);
     selectLanguage("es");
     expect(mockReplace).not.toHaveBeenCalled();
-    expect(screen.getByRole("combobox", { name: "Language" })).toHaveValue("en");
+    expect(screen.getByRole("combobox", { name: "Language" })).toHaveProperty("value", "en");
   });
 
   it("keeps the active locale selected until navigation updates it", () => {
     render(<LanguageSwitcher />);
     selectLanguage("es");
     expect(mockReplace).toHaveBeenCalledWith("/es/dashboard");
-    expect(screen.getByRole("combobox", { name: "Language" })).toHaveValue("en");
+    expect(screen.getByRole("combobox", { name: "Language" })).toHaveProperty("value", "en");
   });
 
   it("reflects the active locale after navigation updates the provider", () => {
@@ -77,6 +77,6 @@ describe("LanguageSwitcher locale persistence (#2134)", () => {
     mockLocale = "es";
     mockPathname = "/es/dashboard";
     rerender(<LanguageSwitcher />);
-    expect(screen.getByRole("combobox", { name: "Language" })).toHaveValue("es");
+    expect(screen.getByRole("combobox", { name: "Language" })).toHaveProperty("value", "es");
   });
 });
