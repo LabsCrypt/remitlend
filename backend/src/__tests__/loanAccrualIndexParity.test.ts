@@ -142,7 +142,7 @@ beforeEach(() => {
       return rows([]);
     }
     if (sql.includes('indexer_state')) {
-      return rows([{ last_indexed_ledger: CURRENT_LEDGER }]);
+      return rows([{ last_ledger: CURRENT_LEDGER }]);
     }
     if (sql.includes('SELECT address FROM contract_events')) {
       return rows([{ address: BORROWER }]);
