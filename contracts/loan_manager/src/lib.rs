@@ -1495,6 +1495,16 @@ impl LoanManager {
         if term_ledgers == 0 {
             return Err(LoanError::InvalidTerm);
         }
+        // Validate both date calculations before checking liquidity or mutating
+        // state. Invalid terms must fail deterministically even in an empty pool.
+        let due_date = env
+            .ledger()
+            .sequence()
+            .checked_add(term_ledgers)
+            .ok_or(LoanError::InvalidTerm)?;
+        let grace_end = due_date
+            .checked_add(Self::grace_period_ledgers(&env))
+            .ok_or(LoanError::InvalidTerm)?;
 
         // Cross-contract READ for liquidity check — still in the CHECKS phase.
         //
@@ -1515,16 +1525,9 @@ impl LoanManager {
 
         loan.status = LoanStatus::Approved;
         loan.term_ledgers = term_ledgers;
-        loan.due_date = env
-            .ledger()
-            .sequence()
-            .checked_add(term_ledgers)
-            .ok_or(LoanError::InvalidTerm)?;
+        loan.due_date = due_date;
         loan.last_interest_ledger = env.ledger().sequence();
-        loan.last_late_fee_ledger = loan
-            .due_date
-            .checked_add(Self::grace_period_ledgers(&env))
-            .expect("grace period overflow");
+        loan.last_late_fee_ledger = grace_end;
         Self::adjust_total_outstanding(&env, &token, transfer_amount);
 
         // Commit state before any cross-contract call (CEI pattern).
