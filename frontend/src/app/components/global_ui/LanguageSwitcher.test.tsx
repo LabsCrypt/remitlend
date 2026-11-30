@@ -18,11 +18,11 @@ describe("LanguageSwitcher locale persistence (#2134)", () => {
     mockPathname = "/en/dashboard";
   });
 
-  function selectLanguage(value: string) {
+  const selectLanguage = (value: string) => {
     fireEvent.change(screen.getByRole("combobox", { name: "Language" }), {
       target: { value },
     });
-  }
+  };
 
   it("preserves nested routes and dynamic segments when switching locale", () => {
     mockPathname = "/en/loans/loan-42/repay";
