@@ -37,9 +37,7 @@ const { setPauseState } = await import('../middleware/pauseGuard.js');
 
 const healthyIndex = (lastIndexedLedger = 900) => {
   mockQuery.mockImplementation(async (sql) =>
-    sql.includes('indexer_state')
-      ? { rows: [{ last_indexed_ledger: lastIndexedLedger }] }
-      : { rows: [] },
+    sql.includes('indexer_state') ? { rows: [{ last_ledger: lastIndexedLedger }] } : { rows: [] },
   );
 };
 

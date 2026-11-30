@@ -430,7 +430,7 @@ describe('GET /api/loans/:loanId', () => {
           },
         ],
       }) // loan events
-      .mockResolvedValueOnce({ rows: [{ last_indexed_ledger: 25 }] }) // getLatestLedger
+      .mockResolvedValueOnce({ rows: [{ last_ledger: 25 }] }) // getLatestLedger
       .mockResolvedValueOnce({ rows: [] }); // loan_disputes (no open disputes)
 
     const response = await request(app).get('/api/loans/123').set(bearer(TEST_BORROWER));
@@ -472,7 +472,7 @@ describe('GET /api/loans/:loanId', () => {
           },
         ],
       }) // loan events
-      .mockResolvedValueOnce({ rows: [{ last_indexed_ledger: 30 }] }) // getLatestLedger (10 ledgers elapsed)
+      .mockResolvedValueOnce({ rows: [{ last_ledger: 30 }] }) // getLatestLedger (10 ledgers elapsed)
       .mockResolvedValueOnce({ rows: [] }); // loan_disputes (no open disputes)
 
     const response = await request(app).get('/api/loans/123').set(bearer(TEST_BORROWER));
@@ -522,7 +522,7 @@ describe('GET /api/loans/:loanId', () => {
           },
         ],
       }) // loan events
-      .mockResolvedValueOnce({ rows: [{ last_indexed_ledger: 30 }] }) // getLatestLedger
+      .mockResolvedValueOnce({ rows: [{ last_ledger: 30 }] }) // getLatestLedger
       .mockResolvedValueOnce({ rows: [] }); // loan_disputes (no open disputes)
 
     const response = await request(app).get('/api/loans/123').set(bearer(TEST_BORROWER));
