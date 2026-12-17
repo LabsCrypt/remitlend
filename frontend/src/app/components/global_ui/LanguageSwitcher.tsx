@@ -25,7 +25,7 @@ export function LanguageSwitcher() {
     <div className="relative flex items-center gap-2 rounded-full border border-zinc-200 px-3 py-1.5 hover:border-zinc-300 transition-colors dark:border-zinc-800 dark:hover:border-zinc-700">
       <Languages className="h-4 w-4 text-zinc-500 dark:text-zinc-400" />
       <select
-        defaultValue={locale}
+        aria-label="Select language" value={locale}
         disabled={isPending}
         onChange={onSelectChange}
         className="bg-transparent text-sm font-medium text-zinc-900 focus:outline-none dark:text-zinc-50 appearance-none cursor-pointer"
