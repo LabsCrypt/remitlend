@@ -2,13 +2,15 @@
 
 import { useState, useMemo } from "react";
 import { useLocale, useTranslations } from "next-intl";
-import { Clock, ArrowUpRight, ArrowDownLeft, ExternalLink } from "lucide-react";
+import { Clock, AlertCircle, ArrowUpRight, ArrowDownLeft, ExternalLink } from "lucide-react";
 import { useWalletStore, selectIsWalletConnected } from "../../stores/useWalletStore";
 import { useLoans, useRemittances } from "../../hooks/useApi";
 import { ErrorBoundary } from "../../components/global_ui/ErrorBoundary";
 import { StatusIndicator } from "../../components/ui/StatusIndicator";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { downloadCsv, rowsToCsv } from "../../utils/csv";
+import { formatDate } from "../../utils/date";
+import { formatCurrency } from "../../components/borrower/loanFormatters";
 
 type FilterType = "all" | "loan" | "remittance";
 
@@ -47,8 +49,10 @@ export default function ActivityPage() {
   const [currentPage, setCurrentPage] = useState(1);
   const [filterType, setFilterType] = useState<FilterType>("all");
 
-  const { data: loans = [], isLoading: loansLoading } = useLoans({ enabled: isConnected });
-  const { data: remittances = [], isLoading: remittancesLoading } = useRemittances({
+  const { data: loans = [], isLoading: loansLoading, isError: loansError } = useLoans({
+    enabled: isConnected,
+  });
+  const { data: remittances = [], isLoading: remittancesLoading, isError: remittancesError } = useRemittances({
     enabled: isConnected,
   });
 
@@ -116,7 +120,7 @@ export default function ActivityPage() {
   function handleExportCsv() {
     const today = new Date().toISOString().split("T")[0];
     const rows = allActivity.map((item) => ({
-      date: formatDate(item.timestamp),
+      date: formatDate(item.timestamp, locale),
       type: item.type,
       amount: item.amount,
       status: item.status,
@@ -197,6 +201,24 @@ export default function ActivityPage() {
                 />
               ))}
             </div>
+          ) : loansError || remittancesError ? (
+            <div className="p-6 text-center border rounded-lg bg-zinc-50 dark:bg-zinc-950/50 border-zinc-200 dark:border-zinc-800">
+              <AlertCircle className="h-12 w-12 mx-auto text-zinc-400 dark:text-zinc-600 mb-4" />
+              <h3 className="text-zinc-900 dark:text-zinc-100 text-lg font-medium mb-2">
+                {t("errorTitle")}
+              </h3>
+              <p className="text-zinc-500 dark:text-zinc-400 mb-6">
+                {loansError
+                  ? t("loansError")
+                  : t("remittancesError")}
+              </p>
+              <button
+                onClick={() => window.location.reload()}
+                className="inline-flex items-center justify-center rounded-full border border-zinc-300 bg-white px-4 py-2 text-xs font-semibold text-zinc-700 transition hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200 dark:hover:bg-zinc-900"
+              >
+                {t("retry")}
+              </button>
+            </div>
           ) : paginatedActivity.length === 0 ? (
             <div className="p-6">
               <EmptyState
@@ -204,13 +226,12 @@ export default function ActivityPage() {
                 title={
                   isFilteredView
                     ? "No matching activity"
-                    : t("emptyState.title") || "No activity yet"
+                    : t("emptyState.title")
                 }
                 description={
                   isFilteredView
                     ? "Try a different filter to see more loan and remittance history."
-                    : t("emptyState.description") ||
-                      "Your transaction history will appear here once you start using RemitLend."
+                    : t("emptyState.description")
                 }
                 actionLabel={isFilteredView ? undefined : "Send your first remittance"}
                 actionHref={isFilteredView ? undefined : `/${locale}/send-remittance`}
@@ -277,7 +298,7 @@ export default function ActivityPage() {
                       {item.amount}
                     </p>
                     <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                      {formatDate(item.timestamp)}
+                      {formatDate(item.timestamp, locale)}
                     </p>
                     <StatusIndicator
                       label={t(`status.${item.status}`)}
@@ -343,18 +364,6 @@ export default function ActivityPage() {
       )}
     </main>
   );
-}
-
-function formatCurrency(value: number): string {
-  return new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(value);
-}
-
-function formatDate(timestamp: string): string {
-  return new Date(timestamp).toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
 }
 
 function getStatusTone(status: string): "success" | "warning" | "danger" | "info" | "neutral" {

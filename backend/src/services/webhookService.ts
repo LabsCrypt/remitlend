@@ -1,7 +1,20 @@
 import crypto from 'node:crypto';
-import { query, withTransaction, type PoolClient } from '../db/connection.js';
+import { query, withTransaction } from '../db/connection.js';
 import logger from '../utils/logger.js';
 import { postWebhook, type WebhookHttpResponse } from './webhookHttp.js';
+import { decryptWebhookSecret, encryptWebhookSecret } from '../utils/webhookSecret.js';
+
+function maskUrlForLog(rawUrl: string): string {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return '[unsupported-url]';
+    }
+    return url.origin;
+  } catch {
+    return '[invalid-url]';
+  }
+}
 
 // #1520 — this array is the single source of truth for which event types
 // external webhook subscribers can register for. docs/webhooks.md's
@@ -278,7 +291,7 @@ export class WebhookService {
           ? withTransaction
           : async (fn: (client: { query: typeof query }) => Promise<unknown>) => fn({ query });
 
-      const rows = (await executeInTx(async (client: PoolClient | { query: typeof query }) => {
+      const rows = (await executeInTx(async (client: any) => {
         const result = await client.query(
           `SELECT wd.id, wd.subscription_id, ws.callback_url, ws.secret, wd.event_id, wd.event_type, 
                   wd.payload, wd.attempt_count
@@ -324,7 +337,7 @@ export class WebhookService {
           delivery.id,
           delivery.subscription_id,
           delivery.callback_url,
-          delivery.secret || undefined,
+          decryptWebhookSecret(delivery.secret),
           delivery.event_id,
           delivery.event_type as WebhookEventType,
           delivery.payload,
@@ -465,8 +478,12 @@ export class WebhookService {
     const result = await query(
       `INSERT INTO webhook_subscriptions (callback_url, event_types, secret, is_active)
        VALUES ($1, $2::jsonb, $3, true)
-       RETURNING id, callback_url, event_types, secret, is_active, created_at, updated_at`,
-      [input.callbackUrl, JSON.stringify(input.eventTypes), input.secret ?? null],
+       RETURNING id, callback_url, event_types, is_active, created_at, updated_at`,
+      [
+        input.callbackUrl,
+        JSON.stringify(input.eventTypes),
+        input.secret ? encryptWebhookSecret(input.secret) : null,
+      ],
     );
 
     return this.mapSubscriptionRow(result.rows[0] as Record<string, unknown>);
@@ -474,7 +491,7 @@ export class WebhookService {
 
   async listSubscriptions(): Promise<WebhookSubscription[]> {
     const result = await query(
-      `SELECT id, callback_url, event_types, secret, is_active, created_at, updated_at
+      `SELECT id, callback_url, event_types, is_active, created_at, updated_at
        FROM webhook_subscriptions
        ORDER BY created_at DESC`,
       [],
@@ -533,7 +550,7 @@ export class WebhookService {
           this.sendToWebhook(
             Number((hook as { id: number }).id),
             String((hook as { callback_url: string }).callback_url),
-            ((hook as { secret?: string | null }).secret ?? undefined) || undefined,
+            decryptWebhookSecret((hook as { secret?: string | null }).secret),
             preparedPayload,
           ),
         ),
@@ -613,7 +630,7 @@ export class WebhookService {
 
         logger.withContext().warn('Webhook delivery failed, scheduled retry', {
           subscriptionId,
-          callbackUrl,
+          callbackUrl: maskUrlForLog(callbackUrl),
           eventId: payload.payload.eventId,
           statusCode: response.status,
           nextRetryAt,
@@ -645,7 +662,7 @@ export class WebhookService {
 
       logger.withContext().error('Failed to send webhook, scheduled retry', {
         subscriptionId,
-        callbackUrl,
+        callbackUrl: maskUrlForLog(callbackUrl),
         eventId: payload.payload.eventId,
         error,
         nextRetryAt,
@@ -654,13 +671,10 @@ export class WebhookService {
   }
 
   private mapSubscriptionRow(row: Record<string, unknown>): WebhookSubscription {
-    const secret = typeof row.secret === 'string' && row.secret.length > 0 ? row.secret : undefined;
-
     return {
       id: Number(row.id),
       callbackUrl: String(row.callback_url),
       eventTypes: (row.event_types as WebhookEventType[]) ?? [],
-      ...(secret ? { secret } : {}),
       isActive: Boolean(row.is_active),
       createdAt: new Date(String(row.created_at)),
       updatedAt: new Date(String(row.updated_at)),

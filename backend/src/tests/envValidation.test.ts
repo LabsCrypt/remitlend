@@ -10,14 +10,14 @@ describe('Environment Variable Validation', () => {
   const setValidEnv = () => {
     process.env.DATABASE_URL = 'postgres://localhost';
     process.env.REDIS_URL = 'redis://localhost';
-    process.env.JWT_SECRET = 'secret';
+    process.env.JWT_SECRET = 'jwt-secret-for-tests'.repeat(4);
     process.env.STELLAR_RPC_URL = 'http://localhost';
     process.env.STELLAR_NETWORK_PASSPHRASE = 'test';
     process.env.LOAN_MANAGER_CONTRACT_ID = 'C1';
     process.env.LENDING_POOL_CONTRACT_ID = 'C2';
     process.env.POOL_TOKEN_ADDRESS = 'T1';
     process.env.LOAN_MANAGER_ADMIN_SECRET = 'S1';
-    process.env.INTERNAL_API_KEY = 'K1';
+    process.env.INTERNAL_API_KEY = 'internal-api-key-for-tests'.repeat(4);
     process.env.FRONTEND_URL = 'http://localhost:3000';
     process.env.SCORE_DELTA_REPAY = '15';
     process.env.SCORE_DELTA_DEFAULT = '50';
@@ -84,6 +84,31 @@ describe('Environment Variable Validation', () => {
 
   it('should not exit if PII_KEK_KEY is set', () => {
     delete process.env.PII_KMS_ENDPOINT;
+
+    expect(() => validateEnvVars()).not.toThrow();
+    expect(mockExit).not.toHaveBeenCalled();
+  });
+
+  it('should pass validation when supplied with deploy.ts emitted contract and token variables', () => {
+    delete process.env.LOAN_MANAGER_CONTRACT_ID;
+    delete process.env.LENDING_POOL_CONTRACT_ID;
+    delete process.env.REMITTANCE_NFT_CONTRACT_ID;
+    delete process.env.MULTISIG_GOVERNANCE_CONTRACT_ID;
+    delete process.env.POOL_TOKEN_ADDRESS;
+
+    expect(() => validateEnvVars()).toThrow('Process.exit called with 1');
+    expect(mockExit).toHaveBeenCalledWith(1);
+    mockExit.mockClear();
+
+    process.env.LOAN_MANAGER_CONTRACT_ID =
+      'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    process.env.LENDING_POOL_CONTRACT_ID =
+      'CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+    process.env.REMITTANCE_NFT_CONTRACT_ID =
+      'CDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD';
+    process.env.MULTISIG_GOVERNANCE_CONTRACT_ID =
+      'CEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE';
+    process.env.POOL_TOKEN_ADDRESS = 'CAS3J7GYCCXG7W35XU4643F2M3T63BGCV2X4D6C4V7G4X6C4V7G4X6C4';
 
     expect(() => validateEnvVars()).not.toThrow();
     expect(mockExit).not.toHaveBeenCalled();

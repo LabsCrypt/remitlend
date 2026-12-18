@@ -13,6 +13,7 @@ pub trait RemittanceNftInterface {
     fn seize_collateral(env: Env, user: Address, minter: Option<Address>);
     fn is_seized(env: Env, user: Address) -> bool;
     fn record_default(env: Env, user: Address, minter: Option<Address>);
+    fn clear_default(env: Env, user: Address, minter: Option<Address>);
     fn is_authorized_minter(env: Env, minter: Address) -> bool;
     fn is_paused(env: Env) -> bool;
 }
@@ -26,10 +27,12 @@ pub trait RateOracleInterface {
 pub trait LendingPoolInterface {
     fn is_paused(env: Env) -> bool;
     fn pool_balance(env: Env, token: Address) -> i128;
-    fn get_total_outstanding(env: Env, token: Address) -> i128;
+    fn adjust_outstanding(env: Env, token: Address, delta: i128);
+    fn distribute_yield(env: Env, from: Address, token: Address, amount: i128);
     fn disburse_loan(env: Env, token: Address, borrower: Address, amount: i128);
 }
 
+mod accrual;
 mod events;
 
 #[contracterror]
@@ -63,6 +66,25 @@ pub enum LoanError {
     InsufficientCollateral = 26,
     LoanNotLiquidatable = 27,
     LoanNotPurgable = 28,
+    /// Raised by `reverse_default` when the loan is not in `Defaulted` state
+    /// (only a default can be reversed — #1803).
+    LoanNotDefaulted = 29,
+    /// Raised when the accrual index cannot be advanced without overflowing
+    /// the fixed-point representation (#1382).
+    IndexOverflow = 30,
+    /// Raised when a stored accrual index is older than the ledger the loan
+    /// was last accrued at, i.e. the on-chain state is inconsistent (#1382).
+    StaleIndex = 31,
+    /// Raised by `extend_loan` when the cumulative term would exceed
+    /// `MaxTermLedgers` (#1661).
+    TermExceedsMax = 32,
+    /// Raised when a batch operation's nonce has already been consumed (or is
+    /// not the next expected value). Prevents replay of an authorized batch
+    /// across the cross-layer ledger (#1375).
+    NonceReused = 33,
+    /// Raised when a batch is submitted after its `valid_until_ledger` window
+    /// has expired (#1375).
+    BatchWindowExpired = 34,
 }
 
 #[contracttype]
@@ -134,6 +156,54 @@ pub enum DataKey {
     MinRateBps,
     MaxRateBps,
     MigratedVersion,
+    /// Amount of collateral moved to the lending pool when a loan was marked
+    /// defaulted. `Loan::collateral_amount` is zeroed by the seize, so without
+    /// this the amount would be unrecoverable and an administrative reversal
+    /// could not refund it (#1803).
+    SeizedCollateral(u32),
+    /// The loan's cumulative accrual index — a `1e18` scaled accumulator of
+    /// `rate x time` shared by the contract, the backend and the frontend
+    /// (#1382). Kept in a separate key so the `Loan` struct layout (and
+    /// therefore every already stored loan) stays untouched.
+    LoanIndex(u32),
+    /// The ledger the loan's cumulative accrual index was committed at
+    /// (#1382). The index and the loan's `last_interest_ledger` are written
+    /// together, so a mismatch means the stored index is not the one the
+    /// loan's interest was derived from.
+    LoanIndexLedger(u32),
+    /// The pool-wide reference index a loan was originated at (#1382).
+    LoanIndexOrigin(u32),
+    /// The pool-wide reference accrual index (#1382).
+    BorrowIndex,
+    /// The ledger the pool-wide reference index was last advanced at (#1382).
+    BorrowIndexLedger,
+    /// Application-level monotonic nonce for idempotent batch authorization.
+    /// Keyed by `(address, op_kind)`; stores the last consumed `nonce` so a
+    /// re-signed batch for an already-applied operation is rejected (#1375).
+    OpNonce(Address, OpKind),
+}
+
+/// Kind of a state-mutating batch operation. Each `(address, op_kind)` pair
+/// tracks an independent monotonic nonce so nonce sequences for different
+/// operation kinds never collide (#1375).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OpKind {
+    ProcessDefaults,
+    ApproveLoans,
+    GovernanceExecute,
+}
+
+/// Per-item outcome recorded in a `batch_receipt` event. Distinguishes an item
+/// that was applied on-chain from one that was skipped (not attempted) or
+/// attempted and reverted, so downstream layers can reconcile precisely
+/// instead of inferring state from ledger events (#1375).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ItemStatus {
+    Applied,
+    Skipped(u32),
+    Reverted(u32),
 }
 
 #[contract]
@@ -250,6 +320,29 @@ impl LoanManager {
         }
     }
 
+    // Returns true when `rate` sits inside the inclusive `[min_rate, max_rate]`
+    // band configured through `set_rate_bounds`.
+    //
+    // The two comparisons are deliberately independent: a rate is out of
+    // bounds when it is *either* below the floor *or* above the ceiling. A
+    // conjunction of the two (`rate < min && rate > max`) is unsatisfiable
+    // for a well-ordered band (`min <= max` is enforced by
+    // `set_rate_bounds`), so it made the guard unsatisfiable and turned the
+    // fallback branch into dead code — a stale or compromised oracle could
+    // then push the rate to zero (free loans) or to an extreme value without
+    // ever being rejected (#1297).
+    fn rate_within_bounds(rate: u32, min_rate: u32, max_rate: u32) -> bool {
+        // The band is inclusive on both ends: a rate exactly equal to the
+        // floor or the ceiling is still a valid, in-band rate.
+        if rate < min_rate {
+            return false;
+        }
+        if rate > max_rate {
+            return false;
+        }
+        true
+    }
+
     // Falls back to the configured default rate (rather than trapping
     // request_loan/refinance) both when the oracle invocation itself fails -
     // e.g. the oracle contract reverts, panics, or returns an undecodable
@@ -269,10 +362,10 @@ impl LoanManager {
                     let min_rate = Self::min_rate_bps(env);
                     let max_rate = Self::max_rate_bps(env);
 
-                    if oracle_rate < min_rate || oracle_rate > max_rate {
-                        Self::read_interest_rate(env)
-                    } else {
+                    if Self::rate_within_bounds(oracle_rate, min_rate, max_rate) {
                         oracle_rate
+                    } else {
+                        Self::read_interest_rate(env)
                     }
                 }
                 _ => Self::read_interest_rate(env),
@@ -341,16 +434,103 @@ impl LoanManager {
         Ok(())
     }
 
+    /// Consume a caller-supplied batch nonce for `(address, op_kind)`.
+    ///
+    /// The first valid nonce for a fresh `(address, op_kind)` pair is `1`;
+    /// each subsequent batch must present exactly `last + 1`. Anything else
+    /// is rejected with `NonceReused`. This makes batch authorization
+    /// application-level idempotent so a re-signed/replayed batch cannot
+    /// double-apply on-chain state (#1375).
+    fn consume_nonce(
+        env: &Env,
+        address: &Address,
+        op_kind: OpKind,
+        nonce: u64,
+    ) -> Result<(), LoanError> {
+        let key = DataKey::OpNonce(address.clone(), op_kind);
+        let last: u64 = env.storage().persistent().get(&key).unwrap_or(0);
+        let expected = last.checked_add(1).ok_or(LoanError::NonceReused)?;
+        if nonce != expected {
+            return Err(LoanError::NonceReused);
+        }
+        env.storage().persistent().set(&key, &nonce);
+        Self::bump_persistent_ttl(env, &key);
+        Ok(())
+    }
+
+    /// Ensure a batch is executed within its authorized ledger window. A
+    /// stale batch must never mutate state after its authorization expires
+    /// (#1375).
+    fn check_batch_window(env: &Env, valid_until_ledger: u32) -> Result<(), LoanError> {
+        if env.ledger().sequence() > valid_until_ledger {
+            return Err(LoanError::BatchWindowExpired);
+        }
+        Ok(())
+    }
+
     fn remaining_principal(loan: &Loan) -> i128 {
         loan.amount
             .checked_sub(loan.principal_paid)
             .expect("principal paid exceeds amount")
     }
 
-    fn accrue_interest(env: &Env, loan: &mut Loan) -> Result<(), LoanError> {
+    /// Accrue the interest of the window that ends at the current ledger.
+    ///
+    /// The amount is derived from the loan's accrual index — the canonical
+    /// `1e18` scaled `rate x time` accumulator that the contract, the
+    /// backend and the frontend share (#1382) — instead of from a formula
+    /// that every layer re-derived on its own. The index based computation
+    /// is bit-for-bit identical to the previous
+    /// `principal * rate * elapsed / (10_000 * term)` formulation: the index
+    /// accumulates `rate x time` exactly, so no precision is lost before the
+    /// final division.
+    ///
+    /// `settle` decides whether the window is *committed*. Mutating
+    /// entrypoints persist the index and publish the `accrue` event so
+    /// indexers can replay the exact windows the contract settled; read-only
+    /// entrypoints (which must not write storage) only compute the same
+    /// numbers.
+    /// Consistency check between the stored index and the loan's own
+    /// accrual state.
+    ///
+    /// The index and `Loan::last_interest_ledger` are written together, so an
+    /// index that was committed at a *later* ledger than the loan's state is
+    /// inconsistent: it does not describe the interest that was booked and
+    /// must not be used to settle.
+    fn check_index_freshness(
+        index_ledger: u32,
+        last_interest_ledger: u32,
+    ) -> Result<(), LoanError> {
+        if index_ledger > last_interest_ledger {
+            return Err(LoanError::StaleIndex);
+        }
+        Ok(())
+    }
+
+    /// The index delta of an accrual window.
+    ///
+    /// Thin wrapper around the shared money crate that maps its overflow
+    /// onto [`LoanError::IndexOverflow`], so a window the index cannot
+    /// represent is reported instead of silently wrapping.
+    fn index_delta(rate_bps: u32, ledgers: i128) -> Result<i128, LoanError> {
+        money::accrual::index_delta(rate_bps, ledgers).map_err(|_| LoanError::IndexOverflow)
+    }
+
+    fn accrue_interest(
+        env: &Env,
+        loan_id: u32,
+        loan: &mut Loan,
+        settle: bool,
+    ) -> Result<(), LoanError> {
         if loan.status != LoanStatus::Approved {
             return Ok(());
         }
+
+        // The index and the loan's accrual state are written together. An
+        // index that was committed at a later ledger than the loan's own
+        // state is inconsistent and must not be used to settle.
+        let (_, index_ledger) = accrual::read_loan_index(env, loan_id);
+        Self::check_index_freshness(index_ledger, loan.last_interest_ledger)?;
 
         let current_ledger = env.ledger().sequence();
         if loan.last_interest_ledger == 0 || current_ledger <= loan.last_interest_ledger {
@@ -363,32 +543,40 @@ impl LoanManager {
             return Ok(());
         }
 
-        let elapsed_ledgers = current_ledger - loan.last_interest_ledger;
-        const PRECISION: i128 = 1_000_000;
-
-        // Calculate interest with high precision. Intermediate values are checked for overflow.
-        let numerator = remaining_principal
-            .checked_mul(loan.interest_rate_bps as i128)
-            .and_then(|v| v.checked_mul(elapsed_ledgers as i128))
-            .and_then(|v| v.checked_mul(PRECISION))
-            .ok_or(LoanError::AmountTooLarge)?;
+        let elapsed_ledgers = (current_ledger - loan.last_interest_ledger) as i128;
+        // The residual is carried at 1e-6 of a stroop; the shared money crate
+        // owns the constant so every layer uses the same precision.
+        const PRECISION: i128 = money::accrual::RESIDUAL_SCALE;
 
         let term_ledgers = if loan.term_ledgers == 0 {
             Self::read_default_term(env) as i128
         } else {
             loan.term_ledgers as i128
         };
-        let denominator = 10_000i128
-            .checked_mul(term_ledgers)
-            .ok_or(LoanError::AmountTooLarge)?;
+
+        // The index delta of the window: `rate / 10_000 * elapsed`, scaled by
+        // 1e18. It is exact (the scale factor is a whole number), so the
+        // interest below is identical to the pre-index computation.
+        let index_delta = Self::index_delta(loan.interest_rate_bps, elapsed_ledgers)?;
+        let (index, _) = accrual::read_loan_index(env, loan_id);
+        let index_after = money::accrual::advance_index(index, index_delta)
+            .map_err(|_| LoanError::IndexOverflow)?;
+
+        // Interest for the window, in units of 1e-6 stroops. The multiply is
+        // performed in 256 bits by the shared money crate, so it cannot
+        // overflow for the largest supported principal and term.
+        let total_interest = money::accrual::interest_from_index_delta(
+            remaining_principal,
+            index_delta,
+            term_ledgers,
+        )
+        .map_err(|_| LoanError::AmountTooLarge)?;
 
         // All stroop-quantity division routes through the shared `money`
         // crate so contracts, backend and frontend apply identical rounding
         // semantics. Floor is used here (not half-even) because the
         // remainder is explicitly carried forward as `interest_residual`
         // rather than discarded, so no precision is lost across calls.
-        let total_interest = money::round_div(numerator, denominator, money::RoundingMode::Floor)
-            .map_err(|_| LoanError::AmountTooLarge)?;
         let interest_delta =
             money::round_div(total_interest, PRECISION, money::RoundingMode::Floor)
                 .map_err(|_| LoanError::AmountTooLarge)?;
@@ -424,6 +612,41 @@ impl LoanManager {
         loan.interest_residual = final_residual;
         loan.last_interest_ledger = current_ledger;
 
+        if settle {
+            // Commit the window: persist the index and announce it so
+            // indexers can reproduce the contract's numbers off-chain.
+            accrual::write_loan_index(env, loan_id, index_after, current_ledger);
+            events::accrue(
+                env,
+                loan_id,
+                index_after,
+                index_delta,
+                total_accrued_delta,
+                final_residual,
+            );
+            Self::advance_borrow_index(env, current_ledger)?;
+        }
+
+        Ok(())
+    }
+
+    /// Advance the pool-wide reference index to `ledger`.
+    ///
+    /// The reference index tracks the *configured* borrow rate, so it can be
+    /// compared against a loan's own index to see whether that loan was
+    /// priced above or below the current market. It is advanced lazily:
+    /// every committed accrual brings it up to date with the current ledger.
+    fn advance_borrow_index(env: &Env, ledger: u32) -> Result<(), LoanError> {
+        let (index, last_ledger) = accrual::read_borrow_index(env);
+        if ledger <= last_ledger {
+            return Ok(());
+        }
+        let elapsed = (ledger - last_ledger) as i128;
+        let rate = Self::read_interest_rate(env);
+        let delta = Self::index_delta(rate, elapsed)?;
+        let updated =
+            money::accrual::advance_index(index, delta).map_err(|_| LoanError::IndexOverflow)?;
+        accrual::write_borrow_index(env, updated, ledger);
         Ok(())
     }
 
@@ -580,6 +803,15 @@ impl LoanManager {
 
         env.storage().instance().set(&key, &updated);
         Self::bump_instance_ttl(env);
+
+        if let Some(lending_pool) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::LendingPool)
+        {
+            let pool_client = PoolClient::new(env, &lending_pool);
+            pool_client.adjust_outstanding(token, &delta);
+        }
     }
 
     fn borrower_loan_count(env: &Env, borrower: &Address) -> u32 {
@@ -698,8 +930,13 @@ impl LoanManager {
         charged_fee
     }
 
-    fn current_total_debt(env: &Env, loan: &mut Loan) -> Result<(i128, i128), LoanError> {
-        Self::accrue_interest(env, loan)?;
+    fn current_total_debt(
+        env: &Env,
+        loan_id: u32,
+        loan: &mut Loan,
+        settle: bool,
+    ) -> Result<(i128, i128), LoanError> {
+        Self::accrue_interest(env, loan_id, loan, settle)?;
         let late_fee_delta = Self::accrue_late_fee(env, loan);
         let total_debt = Self::remaining_principal(loan)
             .checked_add(loan.accrued_interest)
@@ -885,6 +1122,13 @@ impl LoanManager {
         loan.collateral_amount = 0;
         env.storage().persistent().set(&loan_key, &loan);
         Self::bump_persistent_ttl(env, &loan_key);
+
+        // Remember what was seized before zeroing it off the loan record:
+        // `reverse_default` (#1803) needs the amount to refund the borrower
+        // when a default is administratively overturned.
+        let seized_key = DataKey::SeizedCollateral(loan_id);
+        env.storage().persistent().set(&seized_key, &collateral);
+        Self::bump_persistent_ttl(env, &seized_key);
 
         let token: Address = env
             .storage()
@@ -1175,16 +1419,20 @@ impl LoanManager {
         // bumping — #1772: instance storage is capped at 64KB for the whole
         // contract, so per-borrower vectors must not live there).
         let borrower_loans_key = DataKey::BorrowerLoans(borrower.clone());
-        let mut borrower_loans: Vec<u32> = env
-            .storage()
-            .persistent()
-            .get(&borrower_loans_key)
-            .or_else(|| {
-                // Backwards-compat migration read for loans recorded under the
-                // legacy instance-storage layout.
-                env.storage().instance().get(&borrower_loans_key)
-            })
-            .unwrap_or(Vec::new(&env));
+        let mut borrower_loans: Vec<u32> = match env.storage().persistent().get(&borrower_loans_key)
+        {
+            Some(loans) => loans,
+            None => {
+                // Migrate a list recorded under the legacy instance-storage
+                // layout: carry its ids over and drop the instance copy so it
+                // no longer inflates every invocation.
+                let legacy: Option<Vec<u32>> = env.storage().instance().get(&borrower_loans_key);
+                if legacy.is_some() {
+                    env.storage().instance().remove(&borrower_loans_key);
+                }
+                legacy.unwrap_or(Vec::new(&env))
+            }
+        };
         borrower_loans.push_back(loan_counter);
         env.storage()
             .persistent()
@@ -1287,6 +1535,25 @@ impl LoanManager {
         // to spend its tokens.
         PoolClient::new(&env, &lending_pool).disburse_loan(&token, &borrower, &transfer_amount);
 
+        // Record the accrual index anchors for the loan (#1382): the loan's
+        // own index starts at 1.0 and the pool-wide reference index that was
+        // current at approval is the anchor the rate drift is measured
+        // against.
+        accrual::write_loan_index(
+            &env,
+            loan_id,
+            money::accrual::INDEX_SCALE,
+            env.ledger().sequence(),
+        );
+        Self::bump_persistent_ttl(&env, &DataKey::LoanIndex(loan_id));
+        Self::bump_persistent_ttl(&env, &DataKey::LoanIndexLedger(loan_id));
+        accrual::write_loan_index_origin(
+            &env,
+            loan_id,
+            Self::effective_borrow_index(&env, env.ledger().sequence()),
+        );
+        Self::bump_persistent_ttl(&env, &DataKey::LoanIndexOrigin(loan_id));
+
         events::loan_approved(
             &env,
             loan_id,
@@ -1307,8 +1574,73 @@ impl LoanManager {
             .get(&loan_key)
             .ok_or(LoanError::LoanNotFound)?;
         Self::bump_persistent_ttl(&env, &loan_key);
-        let _ = Self::current_total_debt(&env, &mut loan)?;
+        let _ = Self::current_total_debt(&env, loan_id, &mut loan, false)?;
         Ok(loan)
+    }
+
+    /// The pool-wide reference accrual index (#1382).
+    ///
+    /// The reference index accumulates the *configured* borrow rate, so it
+    /// can be compared against a loan's own index to see whether that loan
+    /// was priced above or below the current market. The value returned is
+    /// the one as of the current ledger.
+    pub fn borrow_index(env: Env) -> i128 {
+        let ledger = env.ledger().sequence();
+        Self::effective_borrow_index(&env, ledger)
+    }
+
+    /// A loan's cumulative accrual index as of the current ledger (#1382).
+    ///
+    /// The index is a `1e18` scaled accumulator of `rate x time`: it starts
+    /// at `1.0` when the loan is approved and grows for every ledger the
+    /// loan is outstanding. The interest of an accrual window is derived
+    /// from the difference between two index values.
+    pub fn loan_index(env: Env, loan_id: u32) -> Result<i128, LoanError> {
+        let loan_key = DataKey::Loan(loan_id);
+        let loan: Loan = env
+            .storage()
+            .persistent()
+            .get(&loan_key)
+            .ok_or(LoanError::LoanNotFound)?;
+        Self::bump_persistent_ttl(&env, &loan_key);
+        let (index, index_ledger) = accrual::read_loan_index(&env, loan_id);
+        let current_ledger = env.ledger().sequence();
+        Self::check_index_freshness(index_ledger, loan.last_interest_ledger)?;
+        let advanced = accrual::loan_index(
+            loan.interest_rate_bps,
+            loan.last_interest_ledger,
+            current_ledger,
+        )?;
+        // `accrual::loan_index` returns the index as of `current_ledger`
+        // starting from 1.0; re-base it onto the stored index so the value
+        // is continuous across the loan's whole life.
+        let window_delta = advanced
+            .checked_sub(money::accrual::INDEX_SCALE)
+            .ok_or(LoanError::IndexOverflow)?;
+        money::accrual::advance_index(index, window_delta).map_err(|_| LoanError::IndexOverflow)
+    }
+
+    /// The pool-wide reference index a loan was originated at (#1382).
+    ///
+    /// Comparing it with [`Self::borrow_index`] shows how far the pool's
+    /// reference rate has moved since the loan was priced.
+    pub fn loan_index_origin(env: Env, loan_id: u32) -> Result<i128, LoanError> {
+        if !env.storage().persistent().has(&DataKey::Loan(loan_id)) {
+            return Err(LoanError::LoanNotFound);
+        }
+        Ok(accrual::read_loan_index_origin(&env, loan_id))
+    }
+
+    /// The pool-wide reference index as of `ledger`, without committing it.
+    fn effective_borrow_index(env: &Env, ledger: u32) -> i128 {
+        let (index, last_ledger) = accrual::read_borrow_index(env);
+        if ledger <= last_ledger {
+            return index;
+        }
+        let elapsed = (ledger - last_ledger) as i128;
+        let rate = Self::read_interest_rate(env);
+        let delta = money::accrual::index_delta(rate, elapsed).unwrap_or(0);
+        money::accrual::advance_index(index, delta).unwrap_or(index)
     }
 
     /// Return the raw status discriminant of a loan without accruing interest.
@@ -1391,13 +1723,13 @@ impl LoanManager {
         let current_ledger = env.ledger().sequence();
         let default_ends = loan
             .due_date
-            .checked_add(Self::default_window_ledgers(&env))
-            .expect("default window overflow");
+            .saturating_add(Self::default_window_ledgers(&env));
         if current_ledger > default_ends {
             return Err(LoanError::LoanPastDue);
         }
 
-        let (total_debt, late_fee_delta) = Self::current_total_debt(&env, &mut loan)?;
+        let (total_debt, late_fee_delta) =
+            Self::current_total_debt(&env, loan_id, &mut loan, true)?;
         if amount > total_debt {
             return Err(LoanError::RepaymentExceedsDebt);
         }
@@ -1672,7 +2004,7 @@ impl LoanManager {
             return Ok(false);
         }
 
-        let (total_debt, _) = Self::current_total_debt(&env, &mut loan)?;
+        let (total_debt, _) = Self::current_total_debt(&env, loan_id, &mut loan, false)?;
         let threshold_bps = Self::liquidation_threshold_bps(&env);
         Ok(Self::is_collateral_ratio_below_threshold(
             loan.collateral_amount,
@@ -1696,7 +2028,7 @@ impl LoanManager {
             return Ok((loan.collateral_amount, 0, 0));
         }
 
-        let (total_debt, _) = Self::current_total_debt(&env, &mut loan)?;
+        let (total_debt, _) = Self::current_total_debt(&env, loan_id, &mut loan, false)?;
         let ratio_bps = Self::current_ratio_bps(loan.collateral_amount, total_debt);
         Ok((loan.collateral_amount, total_debt, ratio_bps))
     }
@@ -1740,7 +2072,7 @@ impl LoanManager {
         }
 
         let total_debt = {
-            let (current_total_debt, _) = Self::current_total_debt(&env, &mut loan)?;
+            let (current_total_debt, _) = Self::current_total_debt(&env, loan_id, &mut loan, true)?;
             current_total_debt
         };
         let threshold_bps = Self::liquidation_threshold_bps(&env);
@@ -1795,12 +2127,8 @@ impl LoanManager {
             let underwater_bonus = collateral_amount
                 .checked_mul(Self::MIN_UNDERWATER_BONUS_BPS as i128)
                 .and_then(|v| {
-                    money::round_div(
-                        v,
-                        Self::MAX_RATIO_BPS as i128,
-                        money::RoundingMode::Floor,
-                    )
-                    .ok()
+                    money::round_div(v, Self::MAX_RATIO_BPS as i128, money::RoundingMode::Floor)
+                        .ok()
                 })
                 .unwrap_or(0);
             let debt_portion = collateral_amount
@@ -2102,8 +2430,7 @@ impl LoanManager {
         let current_ledger = env.ledger().sequence();
         let default_ends = loan
             .due_date
-            .checked_add(Self::default_window_ledgers(&env))
-            .expect("default window overflow");
+            .saturating_add(Self::default_window_ledgers(&env));
         if current_ledger > default_ends {
             return Err(LoanError::LoanPastDue);
         }
@@ -2157,7 +2484,7 @@ impl LoanManager {
         }
 
         // Settle all accrued interest and late fees up to now.
-        Self::accrue_interest(&env, &mut loan)?;
+        Self::accrue_interest(&env, loan_id, &mut loan, true)?;
         let _ = Self::accrue_late_fee(&env, &mut loan);
 
         let token: Address = env
@@ -2172,13 +2499,20 @@ impl LoanManager {
             .expect("lending pool not set");
         let token_client = TokenClient::new(&env, &token);
 
-        // Transfer accrued interest + late fees from borrower to lending pool before resetting.
+        // Collect accrued interest + late fees from borrower before resetting.
+        // Routed through `distribute_yield` so the settlement is recognized in
+        // the pool's `total_managed_assets` (and share price); a bare transfer
+        // to the pool is ignored for pricing and would strand LP earnings (#1795).
         let accrued_settlement = loan
             .accrued_interest
             .checked_add(loan.accrued_late_fee)
             .expect("overflow");
         if accrued_settlement > 0 {
-            token_client.transfer(&loan.borrower, &lending_pool, &accrued_settlement);
+            PoolClient::new(&env, &lending_pool).distribute_yield(
+                &loan.borrower,
+                &token,
+                &accrued_settlement,
+            );
         }
 
         loan.interest_paid = loan
@@ -2733,6 +3067,17 @@ impl LoanManager {
         Ok(())
     }
 
+    pub fn set_admin(env: Env, new_admin: Address) {
+        let current_admin = Self::admin(&env);
+        current_admin.require_auth();
+
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        env.storage().instance().remove(&DataKey::ProposedAdmin);
+        Self::bump_instance_ttl(&env);
+        env.events()
+            .publish((Symbol::new(&env, "AdminTransferred"),), new_admin);
+    }
+
     pub fn pause(env: Env) {
         Self::admin(&env).require_auth();
         let paused_at_ledger = env.ledger().sequence();
@@ -2824,6 +3169,134 @@ impl LoanManager {
         Ok(())
     }
 
+    /// Reverse a default that an administrative dispute process has overturned
+    /// (#1803).
+    ///
+    /// Admin-only, and the counterpart of [`Self::check_default`]: it is the
+    /// only path back out of [`LoanStatus::Defaulted`]. Without it
+    /// `adminDisputeController.resolveLoanDispute('reverse')` was a
+    /// database-only fiction — the ledger kept the loan, the seized collateral
+    /// and the borrower's credit record defaulted for good.
+    ///
+    /// What it restores, in one atomic call:
+    ///
+    /// - `status` returns to [`LoanStatus::Approved`] and the outstanding
+    ///   principal that `check_default` removed is added back.
+    /// - The borrower's active-loan slot, freed by `check_default`, is reused.
+    /// - `due_date` is pushed out by the loan's own term (falling back to the
+    ///   configured default term) and the interest/late-fee clocks restart, so
+    ///   the reinstated loan is neither instantly re-defaultable nor charged
+    ///   interest for the window in which it was wrongly defaulted. Debt
+    ///   accrued up to the default is untouched — this reverses the default, not
+    ///   the debt.
+    /// - The collateral seized into the lending pool is transferred back to the
+    ///   borrower, reinstated on the loan, and the `SeizedCollateral` record is
+    ///   cleared.
+    /// - The NFT credit record is repaired: the default count is decremented,
+    ///   the seized flag cleared, and the score penalty refunded.
+    ///
+    /// Two deliberate asymmetries with `check_default`:
+    ///
+    /// - Pausing does **not** block a reversal. An emergency pause freezes new
+    ///   activity; it must not freeze remediation of a wrongful default.
+    /// - [`LoanStatus::Liquidated`] loans are rejected. Their collateral has
+    ///   already been auctioned to a third party and cannot be unwound.
+    ///
+    /// Returns [`LoanError::LoanNotFound`] for an unknown loan,
+    /// [`LoanError::LoanNotDefaulted`] when the loan is not `Defaulted`, and
+    /// [`LoanError::InsufficientPoolLiquidity`] when the pool no longer holds
+    /// enough of the token to refund the seized collateral. Nothing is mutated
+    /// in any of those cases, so a failed reversal leaves the default exactly as
+    /// it was and can be retried once the pool is funded.
+    pub fn reverse_default(env: Env, loan_id: u32) -> Result<(), LoanError> {
+        use soroban_sdk::token::TokenClient;
+
+        Self::admin(&env).require_auth();
+
+        let loan_key = DataKey::Loan(loan_id);
+        let mut loan: Loan = env
+            .storage()
+            .persistent()
+            .get(&loan_key)
+            .ok_or(LoanError::LoanNotFound)?;
+        Self::bump_persistent_ttl(&env, &loan_key);
+
+        if loan.status != LoanStatus::Defaulted {
+            return Err(LoanError::LoanNotDefaulted);
+        }
+
+        let token: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Token)
+            .expect("token not set");
+        let lending_pool: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::LendingPool)
+            .expect("lending pool not set");
+
+        let seized_key = DataKey::SeizedCollateral(loan_id);
+        let seized: i128 = env.storage().persistent().get(&seized_key).unwrap_or(0);
+
+        // ── CHECKS ──────────────────────────────────────────────────────────
+        // Fail before mutating anything if the refund cannot be covered: a
+        // half-applied reversal would be worse than the default it corrects.
+        if seized > 0 {
+            let pool_client = PoolClient::new(&env, &lending_pool);
+            if pool_client.pool_balance(&token) < seized {
+                return Err(LoanError::InsufficientPoolLiquidity);
+            }
+        }
+
+        // ── EFFECTS (all state mutations before any external call) ──────────
+        let borrower = loan.borrower.clone();
+        let restored_principal = Self::remaining_principal(&loan);
+        let term = if loan.term_ledgers > 0 {
+            loan.term_ledgers
+        } else {
+            Self::read_default_term(&env)
+        };
+        let reinstated_at = env.ledger().sequence();
+        let due_date = reinstated_at
+            .checked_add(term)
+            .expect("reinstated due date overflow");
+
+        loan.status = LoanStatus::Approved;
+        loan.due_date = due_date;
+        loan.last_interest_ledger = reinstated_at;
+        loan.last_late_fee_ledger = due_date
+            .checked_add(Self::grace_period_ledgers(&env))
+            .expect("grace period overflow");
+        loan.collateral_amount = seized;
+
+        Self::adjust_total_outstanding(&env, &token, restored_principal);
+        Self::increment_borrower_loan_count(&env, &borrower);
+
+        env.storage().persistent().set(&loan_key, &loan);
+        Self::bump_persistent_ttl(&env, &loan_key);
+
+        // ── INTERACTIONS (external calls last) ──────────────────────────────
+        if seized > 0 {
+            let token_client = TokenClient::new(&env, &token);
+            token_client.transfer(&lending_pool, &borrower, &seized);
+
+            env.storage().persistent().remove(&seized_key);
+            events::collateral_returned(&env, borrower.clone(), loan_id, seized);
+        }
+
+        let nft_client = NftClient::new(&env, &Self::nft_contract(&env));
+        nft_client.apply_score_delta(
+            &borrower,
+            &(Self::DEFAULT_SCORE_PENALTY_POINTS as i32),
+            &Some(env.current_contract_address()),
+        );
+        nft_client.clear_default(&borrower, &Some(env.current_contract_address()));
+
+        events::loan_default_reversed(&env, loan_id, borrower);
+        Ok(())
+    }
+
     /// Extend a loan's due date by the specified number of ledgers.
     /// Only callable by the borrower while the loan is in Approved status.
     /// Rejects extension if loan is defaulted, repaid, or has exceeded max extensions.
@@ -2834,8 +3307,6 @@ impl LoanManager {
         loan_id: u32,
         extra_ledgers: u32,
     ) -> Result<(), LoanError> {
-        use soroban_sdk::token::TokenClient;
-
         borrower.require_auth();
         Self::require_not_paused(&env)?;
 
@@ -2872,8 +3343,7 @@ impl LoanManager {
         let current_ledger = env.ledger().sequence();
         let default_ends = loan
             .due_date
-            .checked_add(Self::default_window_ledgers(&env))
-            .expect("default window overflow");
+            .saturating_add(Self::default_window_ledgers(&env));
         if current_ledger > default_ends {
             return Err(LoanError::LoanPastDue);
         }
@@ -2883,6 +3353,19 @@ impl LoanManager {
             return Err(LoanError::MaxExtensionsReached);
         }
 
+        // Bound `extra_ledgers` against the configured term ceiling
+        // (`MaxTermLedgers`, falling back to `DEFAULT_TERM_LEDGERS`) so a
+        // borrower cannot extend a loan by an unbounded duration (#1126, #1661).
+        let max_extension_ledgers = Self::get_max_term_ledgers(env.clone());
+        if extra_ledgers > max_extension_ledgers {
+            return Err(LoanError::TermExceedsMax);
+        }
+
+        let new_term_ledgers = loan
+            .term_ledgers
+            .checked_add(extra_ledgers)
+            .ok_or(LoanError::TermExceedsMax)?;
+
         // Calculate extension fee (1% of remaining principal)
         let remaining_principal = Self::remaining_principal(&loan);
         let extension_fee = remaining_principal
@@ -2891,7 +3374,29 @@ impl LoanManager {
             .and_then(|v| money::round_div(v, 10_000, money::RoundingMode::Floor).map_err(|_| ()))
             .expect("extension fee overflow");
 
-        // Collect extension fee from borrower if any
+        // Effects: extend the due date, bump the extension count and persist
+        // the loan before any cross-contract call (CEI).
+        let new_due_date = loan
+            .due_date
+            .checked_add(extra_ledgers)
+            .ok_or(LoanError::InvalidExtension)?;
+        loan.due_date = new_due_date;
+        loan.term_ledgers = new_term_ledgers;
+
+        loan.extension_count = loan
+            .extension_count
+            .checked_add(1)
+            .expect("extension count overflow");
+
+        env.storage().persistent().set(&loan_key, &loan);
+        Self::bump_persistent_ttl(&env, &loan_key);
+
+        // Interactions: collect the extension fee from the borrower, if any.
+        // Routed through `distribute_yield` so the fee is recognized in the
+        // pool's `total_managed_assets` (and share price); a bare transfer to
+        // the pool is ignored for pricing and would strand LP earnings (#1794).
+        // A failed transfer reverts the whole invocation, including the
+        // storage write above.
         if extension_fee > 0 {
             let token: Address = env
                 .storage()
@@ -2903,26 +3408,12 @@ impl LoanManager {
                 .instance()
                 .get(&DataKey::LendingPool)
                 .expect("lending pool not set");
-            let token_client = TokenClient::new(&env, &token);
-            token_client.transfer(&borrower, &lending_pool, &extension_fee);
+            PoolClient::new(&env, &lending_pool).distribute_yield(
+                &borrower,
+                &token,
+                &extension_fee,
+            );
         }
-
-        // Extend the due date
-        let new_due_date = loan
-            .due_date
-            .checked_add(extra_ledgers)
-            .expect("due date overflow");
-        loan.due_date = new_due_date;
-
-        // Increment extension count
-        loan.extension_count = loan
-            .extension_count
-            .checked_add(1)
-            .expect("extension count overflow");
-
-        // Persist updated loan
-        env.storage().persistent().set(&loan_key, &loan);
-        Self::bump_persistent_ttl(&env, &loan_key);
 
         // Emit extension event
         events::loan_extended(
@@ -2992,6 +3483,102 @@ impl LoanManager {
         }
 
         Ok(defaulted_count)
+    }
+
+    /// Idempotent, time-bounded batch default processing (#1375).
+    ///
+    /// Authorized by a monotonic `nonce` (replay protection) and an explicit
+    /// `valid_until_ledger` (execution window). Emits exactly one
+    /// `batch_receipt` describing each loan's outcome so downstream indexers
+    /// can reconcile authoritative state without guessing from ledger events.
+    /// A replayed batch with an already-consumed nonce is rejected with
+    /// `NonceReused` before any state is mutated.
+    pub fn process_defaults_batch(
+        env: Env,
+        admin: Address,
+        batch_id: BytesN<32>,
+        loan_ids: Vec<u32>,
+        nonce: u64,
+        valid_until_ledger: u32,
+    ) -> Result<Vec<(u32, ItemStatus)>, LoanError> {
+        admin.require_auth();
+        Self::require_not_paused(&env)?;
+        Self::check_batch_window(&env, valid_until_ledger)?;
+        Self::consume_nonce(&env, &admin, OpKind::ProcessDefaults, nonce)?;
+
+        let mut outcomes: Vec<(u32, ItemStatus)> = Vec::new(&env);
+        for loan_id in loan_ids.iter() {
+            let key = DataKey::Loan(loan_id);
+            let eligible = match env.storage().persistent().get::<_, Loan>(&key) {
+                Some(loan) => loan.status == LoanStatus::Approved,
+                None => false,
+            };
+            if !eligible {
+                outcomes.push_back((loan_id, ItemStatus::Skipped(0)));
+                continue;
+            }
+
+            let mut ids = Vec::new(&env);
+            ids.push_back(loan_id);
+            match Self::check_defaults(env.clone(), ids) {
+                Ok(defaulted) if defaulted > 0 => {
+                    outcomes.push_back((loan_id, ItemStatus::Applied));
+                }
+                Ok(_) => {
+                    outcomes.push_back((loan_id, ItemStatus::Skipped(0)));
+                }
+                Err(err) => {
+                    outcomes.push_back((loan_id, ItemStatus::Reverted(err as u32)));
+                }
+            }
+        }
+
+        events::batch_receipt(&env, batch_id, outcomes.clone());
+        Ok(outcomes)
+    }
+
+    /// Idempotent, time-bounded batch loan approval (#1375).
+    ///
+    /// Mirrors [`Self::process_defaults_batch`] but delegates to
+    /// [`Self::approve_loan`] per item. Uses an independent `OpKind` so nonce
+    /// sequences for approvals and defaults never collide.
+    pub fn approve_loans_batch(
+        env: Env,
+        admin: Address,
+        batch_id: BytesN<32>,
+        loan_ids: Vec<u32>,
+        nonce: u64,
+        valid_until_ledger: u32,
+    ) -> Result<Vec<(u32, ItemStatus)>, LoanError> {
+        admin.require_auth();
+        Self::require_not_paused(&env)?;
+        Self::check_batch_window(&env, valid_until_ledger)?;
+        Self::consume_nonce(&env, &admin, OpKind::ApproveLoans, nonce)?;
+
+        let mut outcomes: Vec<(u32, ItemStatus)> = Vec::new(&env);
+        for loan_id in loan_ids.iter() {
+            let key = DataKey::Loan(loan_id);
+            let is_pending = match env.storage().persistent().get::<_, Loan>(&key) {
+                Some(loan) => loan.status == LoanStatus::Pending,
+                None => false,
+            };
+            if !is_pending {
+                outcomes.push_back((loan_id, ItemStatus::Skipped(0)));
+                continue;
+            }
+
+            match Self::approve_loan(env.clone(), loan_id) {
+                Ok(()) => {
+                    outcomes.push_back((loan_id, ItemStatus::Applied));
+                }
+                Err(err) => {
+                    outcomes.push_back((loan_id, ItemStatus::Reverted(err as u32)));
+                }
+            }
+        }
+
+        events::batch_receipt(&env, batch_id, outcomes.clone());
+        Ok(outcomes)
     }
 }
 

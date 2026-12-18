@@ -24,6 +24,33 @@ const REQUIRED_ENV_VARS = [
   'SCORE_DELTA_LATE',
 ];
 
+const MIN_SECRET_BYTES = 32;
+const SECRET_ENV_VARS = ['JWT_SECRET', 'INTERNAL_API_KEY'] as const;
+
+/**
+ * Parses and validates `TRUST_PROXY_HOPS` as a non-negative integer hop count.
+ * Defaults to `0` (do not trust proxy headers) for safe local development.
+ */
+export function parseTrustProxyHops(raw?: string): number {
+  if (raw === undefined || raw.trim() === '') {
+    return 0;
+  }
+
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid TRUST_PROXY_HOPS value "${raw}": must be a non-negative integer (e.g. 0 for direct connections, 1 behind a single reverse proxy).`,
+    );
+  }
+
+  const hops = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(hops)) {
+    throw new Error(`Invalid TRUST_PROXY_HOPS value "${raw}": integer out of safe range.`);
+  }
+
+  return hops;
+}
+
 /**
  * Validates that all critical environment variables are set and non-empty.
  * Logs a clear error message and halts the process if any requirements are unmet.
@@ -63,7 +90,6 @@ export function validateEnvVars(): void {
   if (!hasKmsEndpoint && !hasKekKey) {
     const boldRed = (msg: string) => `\x1b[1;31m${msg}\x1b[0m`;
     const bold = (msg: string) => `\x1b[1m${msg}\x1b[0m`;
-
     const errorPrefix = boldRed('FATAL ERROR: PII encryption misconfiguration');
     const msg = `PII_KEK_KEY or PII_KMS_ENDPOINT must be provided. ${bold('Both are missing.')}`;
     const actionMsg =
@@ -77,6 +103,28 @@ export function validateEnvVars(): void {
       node_env: process.env.NODE_ENV,
     });
 
+    process.exit(1);
+  }
+
+  const weakSecrets = SECRET_ENV_VARS.filter(
+    (key) => Buffer.byteLength(process.env[key]!.trim(), 'utf8') < MIN_SECRET_BYTES,
+  );
+  if (weakSecrets.length > 0) {
+    const message = `Security-sensitive variables must be at least ${MIN_SECRET_BYTES} bytes: ${weakSecrets.join(', ')}`;
+    console.error(`\n\x1b[1;31mFATAL ERROR: Environment validation failed\x1b[0m\n${message}\n`);
+    logger.error('Environment validation failure', { weakSecrets, node_env: process.env.NODE_ENV });
+    process.exit(1);
+  }
+
+  try {
+    parseTrustProxyHops(process.env.TRUST_PROXY_HOPS);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`\n\x1b[1;31mFATAL ERROR: ${message}\x1b[0m\n`);
+    logger.error('Invalid TRUST_PROXY_HOPS configuration', {
+      value: process.env.TRUST_PROXY_HOPS,
+      node_env: process.env.NODE_ENV,
+    });
     process.exit(1);
   }
 

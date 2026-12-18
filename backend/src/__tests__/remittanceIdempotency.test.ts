@@ -57,6 +57,7 @@ jest.unstable_mockModule('../services/cacheService.js', () => ({
 }));
 
 jest.unstable_mockModule('../db/connection.js', () => ({
+  withAdvisoryLock: async (_key: string, fn: () => Promise<unknown>) => fn(),
   default: { query: jest.fn() },
   query: jest.fn(),
   getClient: jest.fn(),
@@ -135,6 +136,37 @@ describe('POST /api/remittances idempotency', () => {
 
     expect(second.status).toBe(409);
     expect(mockCreateRemittance).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows retrying the same key after a downstream failure', async () => {
+    const idempotencyKey = 'retry-after-downstream-failure';
+    mockCreateRemittance.mockRejectedValueOnce(new Error('downstream failure'));
+
+    const failed = await request(app)
+      .post('/api/remittances')
+      .set(bearer(SENDER))
+      .set('Idempotency-Key', idempotencyKey)
+      .send(payload);
+
+    expect(failed.status).toBe(500);
+    expect(failed.body).toMatchObject({
+      success: false,
+      message: 'Internal server error',
+      error: {
+        code: 'INTERNAL_ERROR',
+        message: 'Internal server error',
+      },
+    });
+
+    const retry = await request(app)
+      .post('/api/remittances')
+      .set(bearer(SENDER))
+      .set('Idempotency-Key', idempotencyKey)
+      .send(payload);
+
+    expect(retry.status).toBe(201);
+    expect(retry.headers['x-idempotent-replayed']).toBe('false');
+    expect(mockCreateRemittance).toHaveBeenCalledTimes(2);
   });
 
   it('returns 409 for a concurrent duplicate while the first is still in flight', async () => {

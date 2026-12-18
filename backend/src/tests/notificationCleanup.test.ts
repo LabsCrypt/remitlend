@@ -2,6 +2,7 @@ import { jest } from '@jest/globals';
 
 // Use unstable_mockModule for robust ESM mocking of the connection module
 jest.unstable_mockModule('../db/connection.js', () => ({
+  withAdvisoryLock: async (_key: string, fn: () => Promise<unknown>) => fn(),
   query: jest.fn(),
   default: {
     query: jest.fn(),
@@ -35,7 +36,7 @@ describe('Notification Cleanup Strategy', () => {
 
       expect(mockedQuery).toHaveBeenCalledWith(
         expect.stringContaining('DELETE FROM notifications'),
-        [retentionDays],
+        [retentionDays, 500],
       );
       expect(deletedCount).toBe(2);
     });
@@ -79,7 +80,7 @@ describe('Notification Cleanup Strategy', () => {
 
       expect(mockedQuery).toHaveBeenCalledWith(
         expect.stringContaining("status IN ('read', 'archived')"),
-        [retentionDays],
+        [retentionDays, 500],
       );
       expect(deletedCount).toBe(5);
     });

@@ -51,7 +51,14 @@
     "description": "Tingnan ang lahat ng iyong mga kahilingan pang-pautang, remesa, at transaksyon sa isang lugar.",
     "notConnected": "Wallet na hindi konektado",
     "connectWalletToViewActivity": "Ikonekta ang iyong wallet upang makita ang iyong kasaysayan ng aktibidad.",
-    "emptyState": "Walang aktibidad pa. Ang iyong mga transaksyon ay lalitaw dito.",
+    "emptyState": {
+      "title": "Wala pang aktibidad",
+      "description": "Lalabas dito ang iyong kasaysayan ng transaksyon kapag nagsimula ka nang gumamit ng RemitLend."
+    },
+    "errorTitle": "Hindi ma-load ang aktibidad",
+    "loansError": "Hindi ma-load ang mga loan. Pakisubukang muli.",
+    "remittancesError": "Hindi ma-load ang mga remittance. Pakisubukang muli.",
+    "retry": "Subukang muli",
     "filters": {
       "all": "Lahat ng Aktibidad",
       "loan": "Mga Pautang",
@@ -81,7 +88,9 @@
     "activity": "Aktibidad",
     "notifications": "Mga Notification",
     "liquidations": "Mga Liquidasyon",
-    "adminDisputes": "Mga Dispute"
+    "adminDisputes": "Mga Dispute",
+    "lend": "Magpautang",
+    "profile": "Aking Profile"
   },
   "Loans": {
     "title": "Mga Loan",
@@ -198,7 +207,12 @@
     "payNowOverdue": "Bayaran Ngayon (Lintasan)",
     "contactSupport": "Kontakin ang Support",
     "viewDetails": "Tingnan ang Mga Detalye",
-    "details": "Mga Detalye"
+    "details": "Mga Detalye",
+    "loanNumber": "Loan #{id}",
+    "liquidated": "Na-liquidate",
+    "liquidatedLabel": "Na-liquidate ang collateral",
+    "repaymentProgress": "Pag-unlad ng Pagbabayad",
+    "repaymentProgressAria": "Pag-unlad ng Pagbabayad: {percent}%"
   },
   "AdminDisputes": {
     "eyebrow": "Pagsusuri ng Admin",
@@ -303,8 +317,10 @@
     },
     "extension": {
       "title": "Humiling ng extension",
-      "extraLedgers": "Dagdag na ledgers",
+      "days": "Tagal ng extension (araw)",
       "newDueDate": "Bagong due date",
+      "fee": "Bayad sa extension",
+      "feeDisclosure": "Naniningil ang kontrata ng 1% ng natitirang principal.",
       "submit": "I-build, Pirmahan at Isumite"
     }
   },
@@ -366,5 +382,31 @@
     "targetContract": "Target na kontrata",
     "expiresAt": "Mawawalan ng bisa",
     "timeToExecutable": "Oras hanggang sa maipatupad"
+  },
+  "LoanTimeline": {
+    "noEvents": "Wala pang mga kaganapan.",
+    "amount": "Halaga:",
+    "events": {
+      "LoanRequested": "Hiningi ang loan",
+      "LoanApproved": "Naaprubahang loan",
+      "LoanRepaid": "Nagbayad na",
+      "LoanDefaulted": "Defaulted ang loan",
+      "Seized": "Kinuha ang collateral"
+    }
+  },
+  "Modal": {
+    "close": "Isara ang modal"
+  },
+  "RepayPage": {
+    "eyebrow": "Portal ng Borrower",
+    "heading": "Bayaran ang Loan #{loanId}",
+    "subheading": "Real-time blockchain settlement para sa iyong mga bayad sa loan.",
+    "amountLabel": "Halaga ng bayad",
+    "decimalsHint": "Hanggang {decimals} decimal na lugar ang sinusuportahan.",
+    "submitButton": "Suriin at Bayaran",
+    "readyTitle": "Handa nang magbayad",
+    "cancelledTitle": "Kinansela ang pagbabayad",
+    "cancelledMessage": "Kinansela mo ang proseso ng pagbabayad.",
+    "cancelledGuidance": "Walang bayad na naisumite. I-update ang halaga at subukan muli."
   }
 }

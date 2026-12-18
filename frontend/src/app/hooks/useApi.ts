@@ -8,7 +8,7 @@
  * Base URL is read from NEXT_PUBLIC_API_URL environment variable.
  */
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   useQuery,
   useMutation,
@@ -22,6 +22,7 @@ import { useUserStore } from "../stores/useUserStore";
 import { isJwtExpired, logoutUser, SessionExpiredError } from "../lib/session";
 import { useWallet } from "../components/providers/WalletProvider";
 import { useContractToast } from "./useContractToast";
+import { useSSE } from "./useSSE";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
 
@@ -109,14 +110,184 @@ export const queryKeys = {
 
 // ─── Base fetch helper ────────────────────────────────────────────────────────
 
+export interface ApiErrorOptions {
+  status?: number;
+  statusText?: string;
+  code?: string | number | null;
+  details?: unknown;
+  body?: unknown;
+  response?: unknown;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly statusCode: number;
+  readonly statusText?: string;
+  readonly code?: string | number;
+  readonly details?: unknown;
+  readonly body?: unknown;
+  readonly response?: unknown;
+
+  constructor(message: string, options?: ApiErrorOptions);
+  constructor(message: string, status: number, code?: string | number, details?: unknown);
+  constructor(
+    message: string,
+    statusOrOptions: number | ApiErrorOptions = {},
+    codeOrOptions?: string | number | ApiErrorOptions,
+    details?: unknown,
+  ) {
+    super(message);
+    this.name = "ApiError";
+
+    const options: ApiErrorOptions =
+      typeof statusOrOptions === "number"
+        ? typeof codeOrOptions === "object" && codeOrOptions !== null
+          ? (codeOrOptions as ApiErrorOptions)
+          : {}
+        : statusOrOptions;
+    const status = typeof statusOrOptions === "number" ? statusOrOptions : (options.status ?? 0);
+    const code =
+      typeof statusOrOptions === "number" &&
+      (typeof codeOrOptions === "string" || typeof codeOrOptions === "number")
+        ? codeOrOptions
+        : (options.code ?? undefined);
+
+    this.status = status;
+    this.statusCode = status;
+    this.statusText = options.statusText;
+    this.code = code ?? undefined;
+    this.details = details ?? options.details ?? options.body;
+    this.body = options.body ?? this.details;
+    this.response = options.response ?? this.body;
+  }
+}
+
+export interface ApiEnvelope<T> {
+  success?: boolean;
+  data?: T;
+  [key: string]: unknown;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function normalizeApiResponse<T = unknown>(
+  response: unknown,
+  key?: string | readonly string[],
+): T {
+  if (!isRecord(response)) {
+    return response as T;
+  }
+
+  const defaultKeys = [
+    "data",
+    "result",
+    "payload",
+    "amortization",
+    "loans",
+    "disputes",
+    "dispute",
+    "nft",
+    "score",
+  ];
+  const keys =
+    key === undefined
+      ? defaultKeys
+      : [...(typeof key === "string" ? [key] : key), "data"].filter(
+          (candidate, index, all) => all.indexOf(candidate) === index,
+        );
+
+  for (const candidate of keys) {
+    if (candidate in response) {
+      return response[candidate] as T;
+    }
+  }
+
+  return response as T;
+}
+
+export const normalizeResponseEnvelope = normalizeApiResponse;
+export const unwrapApiResponse = normalizeApiResponse;
+
+function firstString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function firstCode(...values: unknown[]): string | number | undefined {
+  for (const value of values) {
+    if (typeof value === "string" || typeof value === "number") {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function parseApiErrorPayload(
+  payload: unknown,
+  response: Response,
+): { message: string; code?: string | number } {
+  const fallback = `Request failed with status ${response.status}`;
+  const statusText = typeof response.statusText === "string" ? response.statusText : undefined;
+
+  if (!isRecord(payload)) {
+    return {
+      message: typeof payload === "string" ? payload : (firstString(statusText) ?? fallback),
+    };
+  }
+
+  const nested = isRecord(payload.error) ? payload.error : undefined;
+  return {
+    message:
+      firstString(
+        payload.message,
+        nested?.message,
+        payload.detail,
+        nested?.detail,
+        typeof payload.error === "string" ? payload.error : undefined,
+        statusText,
+      ) ?? fallback,
+    code: firstCode(
+      payload.code,
+      nested?.code,
+      payload.errorCode,
+      nested?.errorCode,
+      payload.error_code,
+      nested?.error_code,
+      payload.statusCode,
+    ),
+  };
+}
+
+async function readApiErrorPayload(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch {
+    if (typeof response.text !== "function") {
+      return undefined;
+    }
+    try {
+      const text = await response.text();
+      return text.trim().length > 0 ? text : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+}
+
 /**
  * Thin fetch wrapper that:
  * - Prepends the API base URL
  * - Sets JSON Content-Type
  * - Attaches the JWT Bearer token when one is stored
- * - Throws a descriptive error on non-2xx responses
+ * - Throws an ApiError carrying HTTP status and error code on non-2xx responses
  */
-async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
   if (!headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
@@ -136,28 +307,73 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
     }
   }
 
-  const response = await fetch(`${API_URL}${path}`, { ...options, headers });
+  // Issue #2299: Forward signal to fetch for proper request cancellation
+  const response = await fetch(`${API_URL}${path}`, { 
+    ...options, 
+    headers,
+    signal: options.signal, // Explicitly forward signal
+  });
 
-  if (response.status === 401 && token) {
-    const error = await response
-      .json()
-      .catch(() => ({ message: "Session expired. Please sign in again." }));
-    logoutUser("expired");
-    throw new SessionExpiredError(error.message);
+  if (response.status === 401) {
+    const payload = await readApiErrorPayload(response);
+    const parsed = parseApiErrorPayload(payload, response);
+    if (token) {
+      logoutUser("expired");
+      const error = new SessionExpiredError(parsed.message);
+      Object.assign(error, {
+        status: 401,
+        statusCode: 401,
+        statusText: response.statusText,
+        code: parsed.code,
+        details: payload,
+      });
+      throw error;
+    }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("auth:session-expired"));
+    }
+    throw new ApiError(parsed.message, {
+      status: 401,
+      statusText: response.statusText,
+      code: parsed.code,
+      details: payload,
+      body: payload,
+    });
   }
 
   if (!response.ok) {
-    // Session expiry: fire a global event so SessionExpiryHandler can intercept
-    if (response.status === 401) {
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("auth:session-expired"));
-      }
-      throw new Error("Session expired. Please sign in again.");
-    }
-    const error = await response.json().catch(() => ({ message: response.statusText }));
-    throw new Error(error.message ?? `Request failed with status ${response.status}`);
+    const payload = await readApiErrorPayload(response);
+    const parsed = parseApiErrorPayload(payload, response);
+    throw new ApiError(parsed.message, {
+      status: response.status,
+      statusText: response.statusText,
+      code: parsed.code,
+      details: payload,
+      body: payload,
+    });
   }
 
+  // Handle 204 No Content and empty-body responses gracefully.
+  // Calling response.json() on an empty body throws "Unexpected end of JSON input",
+  // turning a successful write into a spurious mutation error.
+  if (
+    response.status === 204 ||
+    response.headers.get("content-length") === "0"
+  ) {
+    return undefined as unknown as T;
+  }
+  const contentType = response.headers.get("content-type") ?? "";
+  if (!contentType.includes("application/json")) {
+    // Non-JSON success (e.g. plain-text 200): return undefined so callers
+    // typed as apiFetch<void> don't blow up.
+    const text = await response.text().catch(() => "");
+    if (!text) return undefined as unknown as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      return undefined as unknown as T;
+    }
+  }
   return response.json() as Promise<T>;
 }
 
@@ -172,6 +388,8 @@ export interface Loan {
   status: LoanStatus;
   borrowerId: string;
   createdAt: string;
+  /** ISO-8601 deadline from the backend (accounts for approval time and rollovers). */
+  nextPaymentDeadline?: string;
 }
 
 export interface Remittance {
@@ -272,6 +490,7 @@ export interface BorrowerLoan {
   id: number;
   principal: number;
   accruedInterest: number;
+  accruedLateFee: number;
   totalOwed: number;
   totalRepaid: number;
   nextPaymentDeadline: string;
@@ -300,6 +519,8 @@ export interface LoanDetails {
   approvedAt?: string;
   events: LoanEvent[];
   lateFees?: number;
+  extensionFee?: number;
+  extensionFee?: number;
   collateralLocked?: number;
   collateralRatio?: number;
   healthFactor?: number;
@@ -318,7 +539,7 @@ export interface LiquidatableLoan {
   source: "contract" | "backend";
 }
 
-type RawLiquidatableLoan = Record<string, unknown>;
+export type RawLiquidatableLoan = Record<string, unknown>;
 
 export interface AdminDisputeLoanSummary {
   loanId: number;
@@ -599,17 +820,29 @@ function normalizePaginatedList<T>(response: RawPaginatedResponse<T[]>): Paginat
   };
 }
 
-function normalizeLiquidatableLoan(row: RawLiquidatableLoan): LiquidatableLoan {
-  const healthFactor = numberFrom(row.healthFactor ?? row.health_factor ?? row.health);
-  const collateralRatio = numberFrom(row.collateralRatio ?? row.collateral_ratio ?? row.ratio);
+export const normalizeLiquidatableLoan = (row: RawLiquidatableLoan): LiquidatableLoan => {
+  const rawHealth = row.healthFactor ?? row.health_factor ?? row.health;
+  const rawRatio = row.collateralRatio ?? row.collateral_ratio ?? row.ratio;
+
+  const parsedHealth =
+    rawHealth !== undefined && rawHealth !== null && rawHealth !== ""
+      ? numberFrom(rawHealth)
+      : undefined;
+  const parsedRatio =
+    rawRatio !== undefined && rawRatio !== null && rawRatio !== ""
+      ? numberFrom(rawRatio)
+      : undefined;
+
+  const healthFactor = parsedHealth ?? parsedRatio ?? 0;
+  const collateralRatio = parsedRatio ?? parsedHealth ?? 0;
 
   return {
     loanId: numberFrom(row.loanId ?? row.loan_id ?? row.id),
     borrower: stringFrom(row.borrower ?? row.borrowerAddress ?? row.borrower_address) ?? "",
     collateral: numberFrom(row.collateral ?? row.collateralLocked ?? row.collateral_locked),
     totalDebt: numberFrom(row.totalDebt ?? row.total_debt ?? row.totalOwed ?? row.total_owed),
-    healthFactor: healthFactor || collateralRatio,
-    collateralRatio: collateralRatio || healthFactor,
+    healthFactor,
+    collateralRatio,
     liquidationThreshold: numberFrom(
       row.liquidationThreshold ?? row.liquidation_threshold ?? row.threshold,
     ),
@@ -655,14 +888,24 @@ async function fetchMyTransactionsPage(
   return normalizePaginatedList(response);
 }
 
-async function fetchAllRemittances(status?: string): Promise<Remittance[]> {
+async function fetchAllRemittances(status?: string, maxPages = 5): Promise<Remittance[]> {
+  // Issue #2298: Cap pagination to prevent unbounded downloads
+  // Header search should use server-side search instead of client-side filtering
   const items: Remittance[] = [];
   let cursor: string | null = null;
+  let pageCount = 0;
 
   do {
     const page = await fetchRemittancesPage({ limit: 100, cursor, status });
     items.push(...page.items);
     cursor = page.pageInfo.nextCursor;
+    pageCount++;
+    
+    // Break after maxPages to prevent unbounded memory usage
+    if (pageCount >= maxPages) {
+      console.warn(`[fetchAllRemittances] Stopped after ${maxPages} pages. Consider using server-side search.`);
+      break;
+    }
   } while (cursor);
 
   return items;
@@ -689,9 +932,12 @@ async function fetchBorrowerLoansPage(
 async function fetchAllBorrowerLoans(
   borrowerAddress: string,
   status?: string,
+  maxPages = 5,
 ): Promise<BorrowerLoan[]> {
+  // Issue #2298: Cap pagination to prevent unbounded downloads
   const items: BorrowerLoan[] = [];
   let cursor: string | null = null;
+  let pageCount = 0;
 
   do {
     const page = await fetchBorrowerLoansPage(borrowerAddress, {
@@ -701,6 +947,13 @@ async function fetchAllBorrowerLoans(
     });
     items.push(...page.items);
     cursor = page.pageInfo.nextCursor;
+    pageCount++;
+    
+    // Break after maxPages to prevent unbounded memory usage
+    if (pageCount >= maxPages) {
+      console.warn(`[fetchAllBorrowerLoans] Stopped after ${maxPages} pages. Use pagination for large datasets.`);
+      break;
+    }
   } while (cursor);
 
   return items;
@@ -711,11 +964,12 @@ async function fetchAllBorrowerLoans(
 /**
  * Fetches all loans.
  * Data is cached for 60s (inherits QueryClient default staleTime).
+ * Issue #2299: Accept signal for proper cancellation.
  */
 export function useLoans(options?: Omit<UseQueryOptions<Loan[]>, "queryKey" | "queryFn">) {
   return useQuery<Loan[]>({
     queryKey: queryKeys.loans.all(),
-    queryFn: () => apiFetch<Loan[]>("/loans"),
+    queryFn: ({ signal }) => apiFetch<Loan[]>("/loans", { signal }),
     ...options,
   });
 }
@@ -731,18 +985,8 @@ export function useLoan(
   return useQuery<LoanDetails>({
     queryKey: queryKeys.loans.detail(id ?? ""),
     queryFn: async () => {
-      const response = await apiFetch<LoanDetails | { success: boolean; data: LoanDetails }>(
-        `/loans/${id}`,
-      );
-      if (
-        typeof response === "object" &&
-        response !== null &&
-        "success" in response &&
-        "data" in response
-      ) {
-        return response.data;
-      }
-      return response;
+      const response = await apiFetch<LoanDetails | ApiEnvelope<LoanDetails>>(`/loans/${id}`);
+      return normalizeApiResponse<LoanDetails>(response, "data");
     },
     enabled: !!id,
     ...options,
@@ -759,20 +1003,11 @@ export function useLoanAmortizationSchedule(
   return useQuery<LoanAmortization>({
     queryKey: queryKeys.amortization.schedule(id ?? ""),
     queryFn: async () => {
-      const response = await apiFetch<
-        LoanAmortization | { success: boolean; amortization: LoanAmortization }
-      >(`/loans/${id}/amortization-schedule`);
+      const response = await apiFetch<LoanAmortization | ApiEnvelope<LoanAmortization>>(
+        `/loans/${id}/amortization-schedule`,
+      );
 
-      if (
-        typeof response === "object" &&
-        response !== null &&
-        "success" in response &&
-        "amortization" in response
-      ) {
-        return response.amortization;
-      }
-
-      return response;
+      return normalizeApiResponse<LoanAmortization>(response, "amortization");
     },
     enabled: !!id,
     ...options,
@@ -786,23 +1021,15 @@ export function useLoanAmortizationPreview(
   return useQuery<LoanAmortization>({
     queryKey: queryKeys.amortization.preview(params?.amount ?? 0, params?.termDays ?? 0),
     queryFn: async () => {
-      const response = await apiFetch<
-        LoanAmortization | { success: boolean; amortization: LoanAmortization }
-      >("/loans/amortization-preview", {
-        method: "POST",
-        body: JSON.stringify(params),
-      });
+      const response = await apiFetch<LoanAmortization | ApiEnvelope<LoanAmortization>>(
+        "/loans/amortization-preview",
+        {
+          method: "POST",
+          body: JSON.stringify(params),
+        },
+      );
 
-      if (
-        typeof response === "object" &&
-        response !== null &&
-        "success" in response &&
-        "amortization" in response
-      ) {
-        return response.amortization;
-      }
-
-      return response;
+      return normalizeApiResponse<LoanAmortization>(response, "amortization");
     },
     enabled: Boolean(params),
     ...options,
@@ -821,12 +1048,7 @@ export function useLiquidatableLoans(
         | RawLiquidatableLoan[]
       >("/loans/liquidatable");
 
-      const loans = Array.isArray(response)
-        ? response
-        : "loans" in response
-          ? response.loans
-          : response.data;
-
+      const loans = normalizeApiResponse<RawLiquidatableLoan[]>(response, ["loans", "data"]);
       const fallbackSource = Array.isArray(response) ? undefined : response.source;
       return loans.map((loan) =>
         normalizeLiquidatableLoan({ source: fallbackSource ?? "backend", ...loan }),
@@ -863,15 +1085,18 @@ export function useLoanEvents(
         };
       }
       const response = await apiFetch<LoanEventsResponse>(`/loans/${loanId}/events`);
-      if (response?.success && response.data?.events) {
-        return response.data.events.map((e) => ({
-          type: e.event_type,
-          amount: e.amount,
-          timestamp: e.ledger_closed_at,
-          txHash: e.tx_hash,
-        }));
+      if (response?.success === false) {
+        return [];
       }
-      return [];
+      const payload = normalizeApiResponse<LoanEventsResponse["data"]>(response, "data");
+      return (
+        payload.events?.map((event) => ({
+          type: event.event_type,
+          amount: event.amount,
+          timestamp: event.ledger_closed_at,
+          txHash: event.tx_hash,
+        })) ?? []
+      );
     },
     enabled: !!loanId,
     ...options,
@@ -887,8 +1112,8 @@ export function useMinimumScore(
   return useQuery<LoanConfig>({
     queryKey: queryKeys.loans.config(),
     queryFn: async () => {
-      const response = await apiFetch<{ success: boolean; data: LoanConfig }>("/loans/config");
-      return response.data;
+      const response = await apiFetch<ApiEnvelope<LoanConfig>>("/loans/config");
+      return normalizeApiResponse<LoanConfig>(response, "data");
     },
     ...options,
   });
@@ -1076,7 +1301,7 @@ export function useRemittanceNft(
     queryKey: queryKeys.remittanceNft.byAddress(walletAddress ?? ""),
     queryFn: async () => {
       const response = await apiFetch<RemittanceNftResponse>(`/score/${walletAddress}/nft`);
-      return response.nft;
+      return normalizeApiResponse<RemittanceNftMetadata | null>(response, "nft");
     },
     enabled: !!walletAddress,
     ...options,
@@ -1085,6 +1310,12 @@ export function useRemittanceNft(
 
 /**
  * Fetches the current credit score for the authenticated borrower.
+ *
+ * The SSE stream that invalidates the cache on score-changing events
+ * (LoanRepaid / LoanDefaulted) is built on top of the shared {@link useSSE}
+ * hook, giving it the same maxReconnectAttempts cap and polling fallback as
+ * the notification and loan streams — previously it retried forever with
+ * no fallback.
  */
 export function useCreditScore(
   userId: string | undefined,
@@ -1107,135 +1338,72 @@ export function useCreditScore(
     queryKey: queryKeys.creditScore.byUser(userId ?? ""),
     queryFn: async () => {
       const response = await apiFetch<CreditScoreResponse>(`/score/${userId}`);
-      return response.score;
+      return normalizeApiResponse<number>(response, "score");
     },
     enabled: !!userId,
     ...options,
   });
 
-  useEffect(() => {
-    if (!walletAddress || !authToken || !userId) {
+  // ── SSE invalidation via shared useSSE ──────────────────────────────────
+  //
+  // Preserve the same event mapping: only LoanRepaid / LoanDefaulted events
+  // for the current borrower trigger a cache invalidation. The "init" event
+  // is ignored, just like in the old hand-rolled version.
+
+  const sseUrl =
+    walletAddress && authToken && userId
+      ? `${API_URL}/api/events/stream?borrower=${encodeURIComponent(walletAddress)}`
+      : null;
+
+  type CreditScoreSSEPayload = {
+    type?: string;
+    borrower?: string;
+    eventType?: string;
+  };
+
+  // Stable refs so onMessage can close over latest values without
+  // re-subscribing the stream on every render.
+  const userIdRef = useState(userId)[0] as string | undefined;
+  const walletAddressRef = useState(walletAddress)[0] as string | undefined;
+
+  const onMessage = (payload: CreditScoreSSEPayload) => {
+    if (payload.type === "init") {
       return;
     }
 
-    let cancelled = false;
-    let retryDelay = 1_000;
-    let abortControllerRef: AbortController | null = null;
-    let retryTimeout: ReturnType<typeof setTimeout> | null = null;
+    const scoreChangingEvent =
+      payload.eventType === "LoanRepaid" || payload.eventType === "LoanDefaulted";
 
-    const connect = async () => {
-      if (cancelled) {
-        return;
-      }
+    if (payload.borrower === walletAddressRef && scoreChangingEvent) {
+      const currentScore = queryClient.getQueryData<number>(
+        queryKeys.creditScore.byUser(userIdRef ?? ""),
+      );
 
-      if (abortControllerRef) {
-        abortControllerRef.abort();
-      }
+      setPreviousScoreState({
+        walletAddress: walletAddressRef,
+        previousScore: currentScore,
+      });
 
-      const controller = new AbortController();
-      abortControllerRef = controller;
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.creditScore.byUser(userIdRef ?? ""),
+      });
+    }
+  };
 
-      try {
-        const url = `${API_URL}/api/events/stream?borrower=${encodeURIComponent(walletAddress)}`;
-        const headers: Record<string, string> = {
-          Accept: "text/event-stream",
-        };
+  // Fallback polling: re-fetch the score via REST when SSE is down.
+  const onFallbackPoll = () => {
+    if (userId) {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.creditScore.byUser(userId),
+      });
+    }
+  };
 
-        if (authToken) {
-          headers["Authorization"] = `Bearer ${authToken}`;
-        }
-
-        const response = await fetch(url, {
-          headers,
-          signal: controller.signal,
-        });
-
-        if (!response.ok) {
-          throw new Error(`SSE connection failed: ${response.status}`);
-        }
-
-        if (!response.body) {
-          throw new Error("Response body is null");
-        }
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        retryDelay = 1_000;
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const parts = buffer.split("\n\n");
-          buffer = parts.pop() || "";
-
-          for (const part of parts) {
-            const lines = part.split("\n");
-            for (const line of lines) {
-              if (line.startsWith("data: ")) {
-                const dataStr = line.slice(6);
-                try {
-                  const payload = JSON.parse(dataStr) as {
-                    type?: string;
-                    borrower?: string;
-                    eventType?: string;
-                  };
-
-                  if (payload.type === "init") {
-                    continue;
-                  }
-
-                  const scoreChangingEvent =
-                    payload.eventType === "LoanRepaid" || payload.eventType === "LoanDefaulted";
-
-                  if (payload.borrower === walletAddress && scoreChangingEvent) {
-                    const currentScore = queryClient.getQueryData<number>(
-                      queryKeys.creditScore.byUser(userId ?? ""),
-                    );
-
-                    setPreviousScoreState({
-                      walletAddress,
-                      previousScore: currentScore,
-                    });
-
-                    queryClient.invalidateQueries({
-                      queryKey: queryKeys.creditScore.byUser(userId ?? ""),
-                    });
-                  }
-                } catch {
-                  // Ignore malformed SSE payloads.
-                }
-              }
-            }
-          }
-        }
-      } catch (err) {
-        if (err instanceof Error && err.name === "AbortError") {
-          return;
-        }
-
-        if (!cancelled) {
-          const delay = Math.min(retryDelay, 30_000);
-          retryDelay = Math.min(retryDelay * 2, 30_000);
-          retryTimeout = setTimeout(() => void connect(), delay);
-        }
-      }
-    };
-
-    void connect();
-
-    return () => {
-      cancelled = true;
-      if (abortControllerRef) {
-        abortControllerRef.abort();
-      }
-      if (retryTimeout) {
-        clearTimeout(retryTimeout);
-      }
-    };
-  }, [authToken, queryClient, walletAddress, userId]);
+  useSSE<CreditScoreSSEPayload>({
+    url: sseUrl,
+    onMessage,
+    onFallbackPoll,
+  });
 
   return {
     ...query,
@@ -1271,7 +1439,14 @@ export function useYieldHistory(
           }>
         >
       >(`/pool/depositor/${userId}/yield-history?days=${days}`);
-      return response.data;
+      return normalizeApiResponse<
+        Array<{
+          date: string;
+          earnings: number;
+          apy: number;
+          principal?: number;
+        }>
+      >(response, "data");
     },
     enabled: !!userId,
     ...queryOptions,
@@ -1345,7 +1520,7 @@ export function usePoolStats(options?: Omit<UseQueryOptions<PoolStats>, "queryKe
     queryKey: queryKeys.pool.stats(),
     queryFn: async () => {
       const response = await apiFetch<PoolApiResponse<PoolStats>>("/pool/stats");
-      return response.data;
+      return normalizeApiResponse<PoolStats>(response, "data");
     },
     ...options,
   });
@@ -1372,7 +1547,7 @@ export function useDepositorPortfolio(
       const response = await apiFetch<PoolApiResponse<DepositorPortfolio>>(
         `/pool/depositor/${address}`,
       );
-      return response.data;
+      return normalizeApiResponse<DepositorPortfolio>(response, "data");
     },
     enabled: !!address,
     ...options,
@@ -1428,10 +1603,10 @@ export function useNotifications(
       if (params.type && params.type !== "all") searchParams.set("type", params.type);
       if (params.page) searchParams.set("page", String(params.page));
 
-      const res = await apiFetch<{ success: boolean; data: NotificationsResponse }>(
+      const response = await apiFetch<ApiEnvelope<NotificationsResponse>>(
         `/notifications?${searchParams.toString()}`,
       );
-      return res.data;
+      return normalizeApiResponse<NotificationsResponse>(response, "data");
     },
     refetchInterval: 60_000,
     ...options,
@@ -1505,8 +1680,8 @@ export function useVerifySession(
   return useQuery<AuthSession>({
     queryKey: queryKeys.auth.verify(),
     queryFn: async () => {
-      const response = await apiFetch<{ success: boolean; data: AuthSession }>("/auth/verify");
-      return response.data;
+      const response = await apiFetch<ApiEnvelope<AuthSession>>("/auth/verify");
+      return normalizeApiResponse<AuthSession>(response, "data");
     },
     retry: false,
     ...options,
@@ -1525,12 +1700,7 @@ export function useAdminDisputes(
         | RawAdminDispute[]
       >("/admin/disputes");
 
-      const disputes = Array.isArray(response)
-        ? response
-        : "disputes" in response
-          ? response.disputes
-          : response.data;
-
+      const disputes = normalizeApiResponse<RawAdminDispute[]>(response, ["disputes", "data"]);
       return disputes.map(normalizeDispute);
     },
     refetchInterval: 60_000,
@@ -1551,9 +1721,7 @@ export function useAdminDispute(
         | RawAdminDispute
       >(`/admin/disputes/${id}`);
 
-      const dispute = (
-        "dispute" in response ? response.dispute : "data" in response ? response.data : response
-      ) as RawAdminDispute;
+      const dispute = normalizeApiResponse<RawAdminDispute>(response, ["dispute", "data"]);
       return normalizeDispute(dispute);
     },
     enabled: !!id,
@@ -1786,6 +1954,13 @@ export async function submitLoanTransaction(signedTxXdr: string) {
     method: "POST",
     body: JSON.stringify({ signedTxXdr }),
   });
+}
+
+export async function submitRefinanceLoanTransaction(loanId: string | number, signedTxXdr: string) {
+  return apiFetch<{ success: boolean; txHash: string; status: string }>(
+    `/loans/${loanId}/submit-refinance`,
+    { method: "POST", body: JSON.stringify({ signedTxXdr }) },
+  );
 }
 
 interface BuildLoanTxResponse {

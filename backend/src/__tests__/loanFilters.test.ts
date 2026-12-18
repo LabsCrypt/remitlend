@@ -1,7 +1,6 @@
 import { jest, describe, it, expect, beforeEach, afterAll } from '@jest/globals';
 import request from 'supertest';
 import { Keypair } from '@stellar/stellar-sdk';
-import { generateJwtToken } from '../services/authService.js';
 
 /**
  * Tests for status + date-range filters on GET /api/loans/borrower/:borrower
@@ -25,7 +24,9 @@ const mockQuery: jest.MockedFunction<
 const mockRelease = jest.fn();
 const mockClient = { query: mockQuery, release: mockRelease };
 
-jest.unstable_mockModule('../db/connection.js', () => ({
+const fakeCacheStore = new Map<string, unknown>();
+await jest.unstable_mockModule('../db/connection.js', () => ({
+  withAdvisoryLock: async (_key: string, fn: () => Promise<unknown>) => fn(),
   default: { query: mockQuery },
   query: mockQuery,
   getClient: jest.fn<() => Promise<typeof mockClient>>().mockResolvedValue(mockClient),
@@ -33,17 +34,21 @@ jest.unstable_mockModule('../db/connection.js', () => ({
   withTransaction: jest.fn(),
 }));
 
-jest.unstable_mockModule('../services/cacheService.js', () => ({
+await jest.unstable_mockModule('../services/cacheService.js', () => ({
   cacheService: {
-    get: jest.fn<() => Promise<null>>().mockResolvedValue(null),
-    set: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
-    delete: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
-    ping: jest.fn<() => Promise<string>>().mockResolvedValue('ok'),
-    invalidatePattern: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
+    get: jest.fn(async (key: string) => fakeCacheStore.get(key) ?? null),
+    set: jest.fn(async (key: string, value: unknown) => {
+      fakeCacheStore.set(key, value);
+    }),
+    delete: jest.fn(async (key: string) => {
+      fakeCacheStore.delete(key);
+    }),
+    ping: jest.fn(async () => 'ok'),
+    invalidatePattern: jest.fn(async () => {}),
   },
 }));
 
-jest.unstable_mockModule('../services/sorobanService.js', () => ({
+await jest.unstable_mockModule('../services/sorobanService.js', () => ({
   sorobanService: {
     ping: jest.fn<() => Promise<string>>().mockResolvedValue('ok'),
     healthCheck: jest
@@ -56,6 +61,7 @@ jest.unstable_mockModule('../services/sorobanService.js', () => ({
 }));
 
 const { default: app } = await import('../app.js');
+const { generateJwtToken } = await import('../services/authService.js');
 
 const bearer = (publicKey: string) => ({
   Authorization: `Bearer ${generateJwtToken(publicKey)}`,
@@ -176,6 +182,14 @@ describe('GET /api/loans/borrower/:borrower – filters', () => {
       expect(res.status).toBe(400);
     });
 
+    it('returns 400 for an invalid date in to param', async () => {
+      const res = await request(app)
+        .get(`/api/loans/borrower/${TEST_BORROWER}?to=not-a-date`)
+        .set(bearer(TEST_BORROWER));
+
+      expect(res.status).toBe(400);
+    });
+
     it('returns empty array when date range matches no loans', async () => {
       mockQuery.mockImplementation(async (sql: unknown) => {
         if (typeof sql === 'string' && sql.includes('indexer_state')) {
@@ -242,6 +256,87 @@ describe('GET /api/loans/borrower/:borrower – filters', () => {
         .set(bearer(TEST_BORROWER));
 
       expect(res.status).toBe(400);
+    });
+
+    it('returns 400 when limit is 0 (below minimum 1)', async () => {
+      const res = await request(app)
+        .get(`/api/loans/borrower/${TEST_BORROWER}?limit=0`)
+        .set(bearer(TEST_BORROWER));
+
+      expect(res.status).toBe(400);
+    });
+
+    it('returns 400 when limit is negative', async () => {
+      const res = await request(app)
+        .get(`/api/loans/borrower/${TEST_BORROWER}?limit=-5`)
+        .set(bearer(TEST_BORROWER));
+
+      expect(res.status).toBe(400);
+    });
+
+    it('returns 400 when limit is non-numeric', async () => {
+      const res = await request(app)
+        .get(`/api/loans/borrower/${TEST_BORROWER}?limit=not-a-number`)
+        .set(bearer(TEST_BORROWER));
+
+      expect(res.status).toBe(400);
+    });
+
+    it('accepts boundary limit values (1 and 100)', async () => {
+      mockQuery.mockImplementation(async (sql: unknown) => {
+        if (typeof sql === 'string' && sql.includes('indexer_state')) {
+          return { rows: [{ last_indexed_ledger: 1000 }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      });
+
+      const resMin = await request(app)
+        .get(`/api/loans/borrower/${TEST_BORROWER}?limit=1`)
+        .set(bearer(TEST_BORROWER));
+      expect(resMin.status).toBe(200);
+
+      const resMax = await request(app)
+        .get(`/api/loans/borrower/${TEST_BORROWER}?limit=100`)
+        .set(bearer(TEST_BORROWER));
+      expect(resMax.status).toBe(200);
+    });
+
+    it('accepts cursor parameter for pagination', async () => {
+      mockQuery.mockImplementation(async (sql: unknown) => {
+        if (typeof sql === 'string' && sql.includes('indexer_state')) {
+          return { rows: [{ last_indexed_ledger: 1000 }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      });
+
+      const res = await request(app)
+        .get(`/api/loans/borrower/${TEST_BORROWER}?cursor=sample-cursor-token`)
+        .set(bearer(TEST_BORROWER));
+
+      expect(res.status).toBe(200);
+    });
+  });
+
+  describe('authorization paths', () => {
+    it('returns 401 when request has no authorization header', async () => {
+      const res = await request(app).get(`/api/loans/borrower/${TEST_BORROWER}`);
+      expect(res.status).toBe(401);
+    });
+
+    it('returns 401 when authorization token is invalid', async () => {
+      const res = await request(app)
+        .get(`/api/loans/borrower/${TEST_BORROWER}`)
+        .set({ Authorization: 'Bearer invalid-token-string' });
+      expect(res.status).toBe(401);
+    });
+
+    it('returns 403 when requesting loans for a borrower different from authenticated wallet', async () => {
+      const otherBorrower = Keypair.random().publicKey();
+      const res = await request(app)
+        .get(`/api/loans/borrower/${otherBorrower}`)
+        .set(bearer(TEST_BORROWER));
+
+      expect(res.status).toBe(403);
     });
   });
 });

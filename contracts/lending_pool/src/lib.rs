@@ -76,6 +76,8 @@ pub enum PoolError {
     MinAssetsNotMet = 13,
     /// The computed share/asset amount for an operation rounded down to zero, so no value would actually move.
     ZeroShares = 14,
+    /// The provider's withdrawal cooldown has not elapsed yet.
+    WithdrawalCooldownActive = 15,
 }
 
 /// Storage keys.
@@ -149,8 +151,9 @@ pub struct LendingPool;
 impl LendingPool {
     const INSTANCE_TTL_THRESHOLD: u32 = 17280;
     const INSTANCE_TTL_BUMP: u32 = 518400;
+    /// Threshold (in ledgers) below which the per-lender persistent entries
+    /// (`Shares`, `DepositTimestamp`) are re-extended on access.
     const PERSISTENT_TTL_THRESHOLD: u32 = 17280;
-    const PERSISTENT_TTL_BUMP: u32 = 518400;
     const CURRENT_VERSION: u32 = 3;
     const DEFAULT_WITHDRAWAL_COOLDOWN: u32 = 1_440;
     const SHARE_PRICE_SCALE: i128 = 1_000_000;
@@ -173,11 +176,23 @@ impl LendingPool {
             .extend_ttl(Self::INSTANCE_TTL_THRESHOLD, Self::INSTANCE_TTL_BUMP);
     }
 
+    /// Extend the TTL of a per-lender persistent entry (`Shares` /
+    /// `DepositTimestamp`) to the network's maximum entry TTL.
+    ///
+    /// Unlike the instance entry, which is touched by almost every call,
+    /// these keys are bumped only when their owner transacts — or when
+    /// somebody reads their balance. A passive lender who deposits and then
+    /// leaves the pool alone would otherwise fall below the old fixed
+    /// ~30-day bump, be archived, and be forced through a `RestoreFootprint`
+    /// (and its extra fee) before they could withdraw. Extending to
+    /// `env.storage().max_ttl()` keeps the position alive for the longest
+    /// window the network permits (`max_entry_ttl`), so it can never exceed
+    /// the ledger limit (#1140).
     fn bump_persistent_ttl(env: &Env, key: &DataKey) {
         env.storage().persistent().extend_ttl(
             key,
             Self::PERSISTENT_TTL_THRESHOLD,
-            Self::PERSISTENT_TTL_BUMP,
+            env.storage().max_ttl(),
         );
     }
 
@@ -356,29 +371,40 @@ impl LendingPool {
             .expect("share redeem overflow")
     }
 
-    fn assert_withdrawal_cooldown_elapsed(env: &Env, provider: &Address, token: &Address) {
+    fn assert_withdrawal_cooldown_elapsed(
+        env: &Env,
+        provider: &Address,
+        token: &Address,
+    ) -> Result<(), PoolError> {
         let cooldown = Self::withdrawal_cooldown(env);
         if cooldown == 0 {
-            return;
+            return Ok(());
         }
 
         let Some(deposit_ledger) = Self::read_deposit_timestamp(env, provider, token) else {
-            return;
+            return Ok(());
         };
 
         let current_ledger = env.ledger().sequence();
         if current_ledger < deposit_ledger.saturating_add(cooldown) {
-            panic!("withdrawal_cooldown_active");
+            return Err(PoolError::WithdrawalCooldownActive);
         }
+
+        Ok(())
     }
 
+    /// Burn `shares` and transfer the proportional underlying assets to
+    /// `provider`, returning the number of assets paid out so callers can
+    /// emit path-specific events. Emits the ordinary `Withdraw` event;
+    /// callers that need a distinct signal (see `emergency_withdraw`) emit it
+    /// themselves after this returns.
     fn redeem_shares(
         env: &Env,
         provider: &Address,
         token: &Address,
         shares: i128,
         min_assets_out: i128,
-    ) -> Result<(), PoolError> {
+    ) -> Result<i128, PoolError> {
         if shares <= 0 {
             return Err(PoolError::InvalidAmount);
         }
@@ -485,7 +511,7 @@ impl LendingPool {
             assets_to_return,
             shares,
         );
-        Ok(())
+        Ok(assets_to_return)
     }
 
     // ── Admin / lifecycle ─────────────────────────────────────────────────
@@ -689,8 +715,8 @@ impl LendingPool {
                     .persistent()
                     .set(&deposit_key, &current_ledger);
             } else {
-                let old_ts = Self::read_deposit_timestamp(&env, &provider, &token)
-                    .unwrap_or(current_ledger);
+                let old_ts =
+                    Self::read_deposit_timestamp(&env, &provider, &token).unwrap_or(current_ledger);
                 // weighted_ts = (old_ts * existing_shares + current_ledger * new_shares)
                 //             / (existing_shares + new_shares)
                 let weighted_ts = (old_ts as i128)
@@ -702,9 +728,7 @@ impl LendingPool {
                     })
                     .and_then(|num| num.checked_div(new_shares))
                     .expect("weighted cooldown overflow") as u32;
-                env.storage()
-                    .persistent()
-                    .set(&deposit_key, &weighted_ts);
+                env.storage().persistent().set(&deposit_key, &weighted_ts);
             }
             Self::bump_persistent_ttl(&env, &deposit_key);
         }
@@ -907,12 +931,19 @@ impl LendingPool {
     ) -> Result<(), PoolError> {
         provider.require_auth();
         Self::assert_not_paused(&env)?;
-        Self::assert_withdrawal_cooldown_elapsed(&env, &provider, &token);
-        Self::redeem_shares(&env, &provider, &token, shares, min_assets_out)
+        Self::assert_withdrawal_cooldown_elapsed(&env, &provider, &token)?;
+        // Discard the returned asset amount: the normal path signals only via
+        // the ordinary `Withdraw` event emitted inside `redeem_shares`.
+        Self::redeem_shares(&env, &provider, &token, shares, min_assets_out)?;
+        Ok(())
     }
 
     /// Same as `withdraw` but bypasses the pause flag and cooldown. Still
     /// enforces `min_assets_out`.
+    ///
+    /// On top of the ordinary `Withdraw` event, this emits a distinct
+    /// `EmergencyWithdraw` event so that indexers and monitoring can tell an
+    /// emergency exit apart from a regular withdrawal (#1142).
     pub fn emergency_withdraw(
         env: Env,
         provider: Address,
@@ -921,7 +952,15 @@ impl LendingPool {
         min_assets_out: i128,
     ) -> Result<(), PoolError> {
         provider.require_auth();
-        Self::redeem_shares(&env, &provider, &token, shares, min_assets_out)
+        let assets_returned = Self::redeem_shares(&env, &provider, &token, shares, min_assets_out)?;
+        emergency_withdraw(
+            &env,
+            provider.clone(),
+            token.clone(),
+            assets_returned,
+            shares,
+        );
+        Ok(())
     }
 
     // ── Cooldown views ────────────────────────────────────────────────────
@@ -971,19 +1010,33 @@ impl LendingPool {
         let total_outstanding = Self::read_total_outstanding(&env, &token);
 
         // Utilisation: portion of tracked principal/managed assets currently out on loan.
-        let utilization_bps = if total_managed_assets > 0 && total_outstanding > 0 {
-            let numerator = total_outstanding
-                .checked_mul(10_000)
-                .expect("utilisation overflow");
-            let bps = money::round_div(numerator, total_managed_assets, money::RoundingMode::Floor)
-                .expect("utilisation overflow") as u32;
-            core::cmp::min(bps, 10_000)
-        } else if total_deposits > 0
-            && pool_token_balance < total_deposits
-            && total_outstanding == 0
-        {
-            let borrowed = total_deposits - pool_token_balance;
-            ((borrowed * 10_000) / total_deposits) as u32
+        let utilization_bps = if total_deposits > 0 {
+            // Determine borrowed amount: prefer tracked outstanding, fall back to
+            // balance-derived estimate when the loan-manager address is not configured.
+            let borrowed = if total_outstanding > 0 {
+                total_outstanding
+            } else if pool_token_balance < total_deposits {
+                total_deposits - pool_token_balance
+            } else {
+                0
+            };
+
+            if borrowed > 0 {
+                let denominator = if total_managed_assets > 0 {
+                    total_managed_assets
+                } else {
+                    total_deposits
+                };
+                let numerator = borrowed
+                    .checked_mul(10_000)
+                    .expect("utilisation overflow");
+                let bps =
+                    money::round_div(numerator, denominator, money::RoundingMode::Floor)
+                        .expect("utilisation overflow") as u32;
+                core::cmp::min(bps, 10_000)
+            } else {
+                0
+            }
         } else {
             0
         };
@@ -1162,8 +1215,11 @@ impl LendingPool {
     }
 
     pub fn adjust_outstanding(env: Env, token: Address, delta: i128) {
-        let lending_pool = Self::admin(&env);
-        lending_pool.require_auth();
+        if let Some(lm) = Self::get_loan_manager(env.clone()) {
+            lm.require_auth();
+        } else {
+            Self::admin(&env).require_auth();
+        }
 
         if delta == 0 {
             return;
@@ -1184,6 +1240,7 @@ impl LendingPool {
 
         env.storage().instance().set(&key, &updated);
         Self::bump_instance_ttl(&env);
+        events::outstanding_adjusted(&env, token, delta, updated);
     }
 
     pub fn pool_balance(env: Env, token: Address) -> i128 {

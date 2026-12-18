@@ -3,7 +3,8 @@ import { z } from 'zod';
 import { requireApiKey } from '../middleware/auth.js';
 import { requireJwtAuth, requireRoles } from '../middleware/jwtAuth.js';
 import { strictRateLimiter } from '../middleware/rateLimiter.js';
-import { validateBody } from '../middleware/validation.js';
+import { validateBody, validateQuery } from '../middleware/validation.js';
+import { getAuditLogsQuerySchema } from '../schemas/auditLogSchemas.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { auditLog } from '../middleware/auditLog.js';
 import { defaultChecker } from '../services/defaultChecker.js';
@@ -30,7 +31,13 @@ import { listAuditLogs } from '../controllers/authController.js';
 
 const router = Router();
 
-router.get('/audit-logs', requireJwtAuth, requireRoles('admin'), listAuditLogs);
+router.get(
+  '/audit-logs',
+  requireJwtAuth,
+  requireRoles('admin'),
+  validateQuery(getAuditLogsQuerySchema),
+  listAuditLogs,
+);
 
 router.post(
   '/loans/:loanId/build-reject',
@@ -93,6 +100,8 @@ router.get('/loan-disputes', requireApiKey('admin:disputes'), listLoanDisputes);
 router.post(
   '/loan-disputes/:disputeId/resolve',
   requireApiKey('admin:disputes'),
+  strictRateLimiter,
+  auditLog,
   resolveLoanDispute,
 );
 // New admin JWT-protected endpoints
@@ -102,12 +111,16 @@ router.post(
   '/disputes/:disputeId/resolve',
   requireJwtAuth,
   requireRoles('admin'),
+  strictRateLimiter,
+  auditLog,
   resolveLoanDispute,
 );
 router.post(
   '/disputes/:disputeId/reject',
   requireJwtAuth,
   requireRoles('admin'),
+  strictRateLimiter,
+  auditLog,
   rejectLoanDispute,
 );
 

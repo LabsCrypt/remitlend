@@ -8,14 +8,31 @@ import { jest } from '@jest/globals';
 
 // ESM-compatible mocking
 const mockQuery = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+// Run the transaction callback on the shared mock query, so a test observes
+// the same statement ordering a real transaction would produce.
+const mockWithTransaction = jest.fn(
+  async (fn: (client: { query: typeof mockQuery }) => Promise<unknown>) => fn({ query: mockQuery }),
+);
 jest.unstable_mockModule('../db/connection.js', () => ({
+  withAdvisoryLock: async (_key: string, fn: () => Promise<unknown>) => fn(),
   query: mockQuery,
   default: { query: mockQuery, connect: jest.fn(), end: jest.fn() },
-  withTransaction: jest.fn(),
+  withTransaction: mockWithTransaction,
 }));
 jest.unstable_mockModule('../db/transaction.js', () => ({
   withTransaction: jest.fn(),
   withStellarAndDbTransaction: jest.fn(),
+}));
+
+// The on-chain leg of a dispute reversal (#1803) is submitted through
+// `defaultChecker.reverseDefault`; mocking it keeps the suite off the network
+// and lets the tests drive both the success and the failure path.
+const mockReverseDefault = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+jest.unstable_mockModule('../services/defaultChecker.js', () => ({
+  defaultChecker: { reverseDefault: mockReverseDefault },
+  DefaultChecker: class {},
+  startDefaultCheckerScheduler: jest.fn(),
+  stopDefaultCheckerScheduler: jest.fn(),
 }));
 
 let request: typeof import('supertest');
@@ -106,6 +123,11 @@ afterAll(() => {
   jest.restoreAllMocks();
 });
 
+beforeEach(() => {
+  mockReverseDefault.mockReset();
+  mockWithTransaction.mockClear();
+});
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 describe('Loan Dispute/Appeal Mechanism', () => {
   it('should reject contest if loan is not defaulted', async () => {
@@ -132,14 +154,14 @@ describe('Loan Dispute/Appeal Mechanism', () => {
      *   requireLoanBorrowerAccess:
      *   [1] SELECT address FROM contract_events WHERE loan_id = 42  → TEST_PUBLIC_KEY ✓
      *
-     *   contestDefault:
-     *   [2] SELECT contract_events WHERE event_type='LoanDefaulted'  → found
+     *   contestDefault (inside withTransaction):
+     *   [2] SELECT contract_events WHERE event_type='LoanDefaulted'  → found (address = borrower)
      *   [3] INSERT loan_disputes RETURNING id                    → disputeId
      *   [4] INSERT contract_events LoanDisputed
      */
     mockQuery
       .mockResolvedValueOnce(dbRows([{ address: TEST_PUBLIC_KEY }])) // [1] loanAccess
-      .mockResolvedValueOnce(dbRows([{ loan_id: LOAN_ID }])) // [2] defaulted check
+      .mockResolvedValueOnce(dbRows([{ loan_id: LOAN_ID, address: TEST_PUBLIC_KEY }])) // [2] defaulted + ownership check
       .mockResolvedValueOnce(dbRows([{ id: DISPUTE_ID }])) // [3] dispute INSERT
       .mockResolvedValueOnce(dbOk()); // [4] LoanDisputed event
 
@@ -152,6 +174,44 @@ describe('Loan Dispute/Appeal Mechanism', () => {
     expect(res.body.success).toBe(true);
 
     disputeId = res.body.disputeId ?? disputeId;
+
+    // Both inserts must share one transaction, and the event must satisfy the
+    // NOT NULL columns on contract_events (#140).
+    expect(mockWithTransaction).toHaveBeenCalledTimes(1);
+    const eventInsert = mockQuery.mock.calls.find(
+      (call) => typeof call[0] === 'string' && (call[0] as string).includes('LoanDisputed'),
+    );
+    expect(eventInsert).toBeDefined();
+    expect(eventInsert![0]).toContain('event_id');
+    expect(eventInsert![1]).toEqual([
+      expect.any(String),
+      LOAN_ID,
+      TEST_PUBLIC_KEY,
+      `dispute:${DISPUTE_ID}`,
+      process.env.LOAN_MANAGER_CONTRACT_ID || 'offchain_dispute',
+    ]);
+  });
+
+  it('should reject a contest when the defaulted loan belongs to another borrower', async () => {
+    /**
+     * POST /api/loans/42/contest-default
+     *   requireLoanOwner:
+     *   [1] SELECT address FROM loan_events WHERE loan_id = 42  → TEST_PUBLIC_KEY (middleware passes)
+     *
+     *   contestDefault:
+     *   [2] SELECT contract_events WHERE event_type='LoanDefaulted'  → address = OTHER borrower → 403
+     */
+    const OTHER_PUBLIC_KEY = 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H';
+    mockQuery
+      .mockResolvedValueOnce(dbRows([{ address: TEST_PUBLIC_KEY }])) // [1] loanOwner
+      .mockResolvedValueOnce(dbRows([{ loan_id: LOAN_ID, address: OTHER_PUBLIC_KEY }])); // [2] defaulted event owned by another borrower
+
+    const res = await request(app)
+      .post(`/api/loans/${defaultedLoanId}/contest-default`)
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ reason: 'Attempting to hijack another borrower default.' });
+
+    expect(res.status).toBe(403);
   });
 
   it('should freeze penalty accrual during dispute', async () => {
@@ -246,10 +306,18 @@ describe('Loan Dispute/Appeal Mechanism', () => {
   it('should allow admin to resolve dispute as reverse', async () => {
     /**
      * resolveLoanDispute:
+     *   [0] defaultChecker.reverseDefault(loanId)  → on-chain tx (mocked)
      *   [1] SELECT loan_disputes WHERE id = disputeId AND status='open'  → found
      *   [2] UPDATE loan_disputes SET status='resolved'
      *   [3] INSERT contract_events DefaultReversed  (action = 'reverse')
      */
+    mockReverseDefault.mockResolvedValueOnce({
+      loanId: LOAN_ID,
+      txHash: 'c0ffee1234',
+      ledger: 4321,
+      txStatus: 'SUCCESS',
+    });
+
     mockQuery
       .mockResolvedValueOnce(
         dbRows([
@@ -271,5 +339,57 @@ describe('Loan Dispute/Appeal Mechanism', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
+    expect(mockReverseDefault).toHaveBeenCalledWith(LOAN_ID);
+
+    // The recorded event must carry the real on-chain tx hash, not the
+    // synthetic `admin-dispute:<id>` marker this used to write (#1803).
+    const insertCall = mockQuery.mock.calls.find(
+      (call) => typeof call[0] === 'string' && (call[0] as string).includes('DefaultReversed'),
+    );
+    expect(insertCall).toBeDefined();
+    const insertParams = insertCall![1] as unknown[];
+    expect(insertParams).toContain('c0ffee1234');
+    expect(insertParams.some((p) => typeof p === 'string' && p.startsWith('admin-dispute:'))).toBe(
+      false,
+    );
+  });
+
+  it('should not resolve a dispute when the on-chain reversal fails', async () => {
+    /**
+     * resolveLoanDispute with action='reverse', on-chain call fails:
+     *   [1] SELECT loan_disputes WHERE id = disputeId AND status='open'  → found
+     *   → throws 503 before any UPDATE or contract_events INSERT, so the dispute
+     *     stays open instead of being recorded as resolved.
+     */
+    mockReverseDefault.mockResolvedValueOnce({
+      loanId: LOAN_ID,
+      error: 'prepareTransaction failed: pool liquidity unavailable',
+    });
+
+    // Scope the call count to this test: earlier tests in the file share the
+    // same `mockQuery` instance.
+    mockQuery.mockClear();
+    mockQuery.mockResolvedValueOnce(
+      dbRows([
+        {
+          id: disputeId,
+          loan_id: LOAN_ID,
+          borrower: TEST_PUBLIC_KEY,
+          status: 'open',
+        },
+      ]),
+    );
+
+    const res = await request(app)
+      .post(`/api/admin/loan-disputes/${disputeId}/resolve`)
+      .set('x-api-key', ADMIN_API_KEY)
+      .send({ action: 'reverse', resolution: 'Default was incorrect.' });
+
+    expect(res.status).toBe(503);
+    // The dispute lookup and error audit log ran — nothing was marked resolved.
+    expect(mockQuery).toHaveBeenCalledTimes(2);
+    const statements = mockQuery.mock.calls.map((call) => String(call[0]));
+    expect(statements.some((sql) => sql.includes('UPDATE loan_disputes'))).toBe(false);
+    expect(statements.some((sql) => sql.includes('DefaultReversed'))).toBe(false);
   });
 });

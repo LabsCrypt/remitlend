@@ -31,6 +31,15 @@ stricter rate limit (10 requests/minute/IP) to prevent abuse.
 
 ---
 
+## Docker Compose (`docker-compose*.yml`)
+
+| Variable            | Dev | Staging | Default | Description                                                                 |
+| ------------------- | --- | ------- | ------- | --------------------------------------------------------------------------- |
+| `POSTGRES_PASSWORD` | ✓   | ✓       | (none)  | Password for the PostgreSQL container; read from a gitignored root `.env`    |
+| `DATABASE_URL`      | ✓   | ✓       | (none)  | Backend database URL; read from a gitignored root `.env` or server secret    |
+
+---
+
 ## Backend (`backend/`)
 
 | Variable | Dev | Staging | Prod | Default | Description | Source |
@@ -39,7 +48,8 @@ stricter rate limit (10 requests/minute/IP) to prevent abuse.
 | `CORS_ALLOWED_ORIGINS` | ✓ | ✓ | ✓ | `http://localhost:3000,http://localhost:3001` | Comma-separated origins allowed by CORS | `backend/src/config/index.ts` |
 | `FRONTEND_URL` | ✓ | ✓ | ✓ | `http://localhost:3000` | Frontend base URL used for links | `backend/src/config/index.ts` |
 | `PORT` | ✓ | ✓ | ✓ | `3001` | HTTP port the API listens on | `backend/src/index.ts` |
-| `DATABASE_URL` | ✓ | ✓ | ✓ | `postgres://postgres:postgres@db:5432/remitlend` | PostgreSQL connection string | `backend/src/db/connection.js` |
+| `TRUST_PROXY_HOPS` | ✓ | ✓ | ✓ | `0` | Number of trusted reverse-proxy hops for `app.set('trust proxy', ...)` (`0` for direct local dev, `1` behind a single nginx/Docker proxy) | `backend/src/app.ts` |
+| `DATABASE_URL` | ✓ | ✓ | ✓ | (none; supplied by Docker Compose or server env) | PostgreSQL connection string | `backend/src/db/connection.js` |
 | `DB_CONN_TIMEOUT_MS` | — | ✓ | ✓ | `10000` | Pool connection timeout in ms; pool.connect() rejects instead of hanging | `backend/src/db/connection.ts` |
 | `DB_STATEMENT_TIMEOUT_MS` | — | ✓ | ✓ | `30000` | Per-query statement_timeout in ms; a stuck query never holds a connection indefinitely | `backend/src/db/connection.ts` |
 | `REDIS_URL` | ✓ | ✓ | ✓ | `redis://redis:6379` | Redis connection string | `backend/src/services/cacheService.ts` |
@@ -96,6 +106,9 @@ stricter rate limit (10 requests/minute/IP) to prevent abuse.
 | `TWILIO_ACCOUNT_SID` | — | ✓ | ✓ | — | Twilio account SID for SMS | `backend/src/services/smsService.ts` |
 | `TWILIO_AUTH_TOKEN` | — | ✓ | ✓ | — | Twilio auth token | `backend/src/services/smsService.ts` |
 | `TWILIO_PHONE_NUMBER` | — | ✓ | ✓ | — | Twilio sender phone number | `backend/src/services/smsService.ts` |
+| `PII_KMS_ENDPOINT` | — | ✓ | ✓ | — | KMS endpoint that wraps/unwrap the data encryption keys of the PII envelope. Either this or `PII_KEK_KEY` must be set. | `backend/src/services/piiCrypto.ts` |
+| `PII_KEK_KEY` | ✓ | — | — | — | Local key encryption key (32 bytes, hex encoded) that wraps the data encryption keys of the PII envelope. Either this or `PII_KMS_ENDPOINT` must be set. | `backend/src/services/piiCrypto.ts` |
+| `PII_KEK_ID` | — | ✓ | ✓ | `default-kek` | Identifier of the key encryption key that is recorded with every encrypted PII field | `backend/src/services/piiCrypto.ts` |
 
 ---
 

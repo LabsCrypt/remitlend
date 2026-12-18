@@ -21,6 +21,8 @@ let globalPauseState: PauseState = {
   contracts: [],
 };
 
+let pauseRefreshTimer: ReturnType<typeof setInterval> | undefined;
+
 /**
  * Updates the global pause state from the database.
  * Called periodically and after pause/unpause events.
@@ -63,7 +65,13 @@ export async function updatePauseStateFromDatabase(): Promise<void> {
 // Routes that must remain accessible even when contracts are paused.
 // Authentication endpoints allow admins to log in during an incident, and
 // admin recovery routes let them investigate and resolve the pause.
-const PAUSE_EXEMPT_PREFIXES = ['/api/auth/', '/admin/'];
+const PAUSE_EXEMPT_PREFIXES = [
+  '/api/auth/',
+  '/api/v1/auth/',
+  '/api/admin/',
+  '/api/v1/admin/',
+  '/admin/',
+];
 
 export function pauseGuard(req: Request, _res: Response, next: NextFunction): void {
   // Allow read-only operations
@@ -145,7 +153,7 @@ export async function setPauseState(
          reason = $3,
          contracts = $4,
          updated_at = NOW()`,
-      [isPaused, now, reason || null, JSON.stringify(contracts)],
+      [isPaused, now, reason || null, contracts],
     );
 
     // Update in-memory state
@@ -194,11 +202,31 @@ export async function initializePauseState(): Promise<void> {
     // Load initial state
     await updatePauseStateFromDatabase();
 
+    startPauseStateRefresh();
+
     logger.info('Pause guard initialized');
   } catch (error) {
     logger.error('Failed to initialize pause state', { error });
     throw error;
   }
+}
+
+/** Keep every API replica's in-memory guard synchronized with the shared row. */
+export function startPauseStateRefresh(): void {
+  if (pauseRefreshTimer || process.env.NODE_ENV === 'test') return;
+  const intervalMs = Number.parseInt(process.env.PAUSE_STATE_REFRESH_MS ?? '5000', 10);
+  pauseRefreshTimer = setInterval(
+    () => {
+      void updatePauseStateFromDatabase();
+    },
+    Number.isFinite(intervalMs) && intervalMs > 0 ? intervalMs : 5000,
+  );
+  pauseRefreshTimer.unref?.();
+}
+
+export function stopPauseStateRefresh(): void {
+  if (pauseRefreshTimer) clearInterval(pauseRefreshTimer);
+  pauseRefreshTimer = undefined;
 }
 
 /**

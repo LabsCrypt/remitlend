@@ -2,7 +2,6 @@ import request from 'supertest';
 import { jest } from '@jest/globals';
 import { Keypair } from '@stellar/stellar-sdk';
 import jwt from 'jsonwebtoken';
-import { generateJwtToken } from '../services/authService.js';
 
 type MockQueryResult = { rows: unknown[]; rowCount?: number };
 
@@ -23,7 +22,9 @@ const mockClient = {
   release: mockRelease,
 };
 
-jest.unstable_mockModule('../db/connection.js', () => ({
+const fakeCacheStore = new Map<string, unknown>();
+await jest.unstable_mockModule('../db/connection.js', () => ({
+  withAdvisoryLock: async (_key: string, fn: () => Promise<unknown>) => fn(),
   default: { query: mockQuery },
   query: mockQuery,
   getClient: jest.fn<() => Promise<typeof mockClient>>().mockResolvedValue(mockClient),
@@ -32,12 +33,16 @@ jest.unstable_mockModule('../db/connection.js', () => ({
 }));
 
 // Mock CacheService to prevent Redis connections
-jest.unstable_mockModule('../services/cacheService.js', () => ({
+await jest.unstable_mockModule('../services/cacheService.js', () => ({
   cacheService: {
-    get: jest.fn<() => Promise<null>>().mockResolvedValue(null),
-    set: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
-    delete: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
-    ping: jest.fn<() => Promise<string>>().mockResolvedValue('ok'),
+    get: jest.fn(async (key: string) => fakeCacheStore.get(key) ?? null),
+    set: jest.fn(async (key: string, value: unknown) => {
+      fakeCacheStore.set(key, value);
+    }),
+    delete: jest.fn(async (key: string) => {
+      fakeCacheStore.delete(key);
+    }),
+    ping: jest.fn(async () => 'ok'),
   },
 }));
 
@@ -100,7 +105,9 @@ const mockSubmitSignedTx =
   jest.fn<
     (signedTxXdr: string) => Promise<{ txHash: string; status: string; resultXdr?: string }>
   >();
-jest.unstable_mockModule('../services/sorobanService.js', () => ({
+// Raw stroops, as the real service returns them.
+const mockGetPoolBalance = jest.fn<() => Promise<number>>().mockResolvedValue(100_000_000_000); // 10,000 tokens
+await jest.unstable_mockModule('../services/sorobanService.js', () => ({
   sorobanService: {
     buildRequestLoanTx: mockBuildRequestLoanTx,
     buildRepayTx: mockBuildRepayTx,
@@ -110,12 +117,14 @@ jest.unstable_mockModule('../services/sorobanService.js', () => ({
     buildExtendLoanTx: mockBuildExtendLoanTx,
     buildLiquidateTx: mockBuildLiquidateTx,
     submitSignedTx: mockSubmitSignedTx,
+    getPoolBalance: mockGetPoolBalance,
   },
 }));
 
 await import('../db/connection.js');
 await import('../services/sorobanService.js');
 const { default: app } = await import('../app.js');
+const { generateJwtToken } = await import('../services/authService.js');
 
 const mockedQuery = mockQuery;
 
@@ -136,6 +145,7 @@ const bearerWithScopes = (publicKey: string, scopes: string[]) => ({
 beforeEach(() => {
   mockedQuery.mockReset();
   jest.clearAllMocks();
+  fakeCacheStore.clear();
 });
 
 afterAll(() => {
@@ -256,6 +266,52 @@ describe('POST /api/loans/request', () => {
       .send({ borrowerPublicKey: TEST_BORROWER });
     expect(response.status).toBe(400);
   });
+
+  describe('pool liquidity pre-flight check (#139)', () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+
+    beforeEach(() => {
+      // The pre-flight check is skipped under NODE_ENV=test.
+      process.env.NODE_ENV = 'development';
+      mockGetPoolBalance.mockResolvedValue(100_000_000_000);
+    });
+
+    afterEach(() => {
+      process.env.NODE_ENV = originalNodeEnv;
+      mockGetPoolBalance.mockReset();
+      mockGetPoolBalance.mockResolvedValue(100_000_000_000);
+    });
+
+    it('rejects a request larger than the pool balance measured in tokens', async () => {
+      // 1,000 stroops is 0.0001 tokens — far below the 1,000 token request.
+      mockGetPoolBalance.mockResolvedValueOnce(1_000);
+
+      const response = await request(app)
+        .post('/api/loans/request')
+        .set(bearer(TEST_BORROWER))
+        .send({ amount: 1000, borrowerPublicKey: TEST_BORROWER });
+
+      expect(response.status).toBe(400);
+      expect(response.body.message).toContain('0.0001 tokens');
+      expect(mockBuildRequestLoanTx).not.toHaveBeenCalled();
+    });
+
+    it('accepts a request covered by the pool balance', async () => {
+      mockGetPoolBalance.mockResolvedValueOnce(10_000_000_000); // 1,000 tokens
+      mockBuildRequestLoanTx.mockResolvedValueOnce({
+        unsignedTxXdr: 'AAAA...base64xdr',
+        networkPassphrase: 'Test SDF Network ; September 2015',
+      });
+
+      const response = await request(app)
+        .post('/api/loans/request')
+        .set(bearer(TEST_BORROWER))
+        .send({ amount: 1000, borrowerPublicKey: TEST_BORROWER });
+
+      expect(response.status).toBe(200);
+      expect(mockGetPoolBalance).toHaveBeenCalledTimes(1);
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -267,6 +323,15 @@ describe('POST /api/loans/submit', () => {
       .post('/api/loans/submit')
       .send({ signedTxXdr: 'c2lnbmVkLXhkcg==' });
     expect(response.status).toBe(401);
+  });
+
+  it('should reject authenticated requests without the write scope', async () => {
+    const response = await request(app)
+      .post('/api/loans/submit')
+      .set(bearerWithScopes(TEST_BORROWER, ['read:loans']))
+      .send({ signedTxXdr: 'c2lnbmVkLXhkcg==' });
+
+    expect(response.status).toBe(403);
   });
 
   it('should submit a signed transaction', async () => {
@@ -284,6 +349,50 @@ describe('POST /api/loans/submit', () => {
     expect(response.body.success).toBe(true);
     expect(response.body.txHash).toBe('abc123hash');
     expect(response.body.status).toBe('SUCCESS');
+  });
+
+  it('upserts repeated submissions with the same transaction hash', async () => {
+    mockSubmitSignedTx.mockResolvedValue({ txHash: 'duplicate-hash', status: 'SUCCESS' });
+
+    const submit = () =>
+      request(app)
+        .post('/api/loans/submit')
+        .set(bearer(TEST_BORROWER))
+        .send({ signedTxXdr: 'c2lnbmVkLXhkci1kYXRh' });
+
+    const first = await submit();
+    const duplicate = await submit();
+
+    expect(first.status).toBe(200);
+    expect(duplicate.status).toBe(200);
+    const hashWrites = mockedQuery.mock.calls.filter(([sql]) =>
+      String(sql).includes('INSERT INTO transaction_submissions'),
+    );
+    expect(hashWrites).toHaveLength(2);
+    for (const [sql, params] of hashWrites) {
+      expect(String(sql)).toContain('ON CONFLICT (tx_hash) DO UPDATE');
+      expect(params).toEqual(['duplicate-hash', 'SUCCESS', TEST_BORROWER]);
+    }
+  });
+
+  it('returns the structured internal error contract when submission fails', async () => {
+    mockSubmitSignedTx.mockRejectedValueOnce(new Error('RPC rejected the transaction'));
+
+    const response = await request(app)
+      .post('/api/loans/submit')
+      .set(bearer(TEST_BORROWER))
+      .send({ signedTxXdr: 'c2lnbmVkLXhkci1kYXRh' });
+
+    expect(response.status).toBe(500);
+    expect(response.body).toEqual({
+      success: false,
+      message: 'Internal server error',
+      error: expect.objectContaining({
+        code: expect.any(String),
+        message: 'Internal server error',
+      }),
+    });
+    expect(response.body.message).not.toContain('RPC rejected');
   });
 
   it('should reject missing signedTxXdr', async () => {
@@ -328,7 +437,7 @@ describe('GET /api/loans/:loanId', () => {
 
     expect(response.status).toBe(200);
     expect(response.body.success).toBe(true);
-    expect(response.body.loanId).toBe('123');
+    expect(response.body.loanId).toBe(123);
     expect(response.body.summary.principal).toBe(10000000000);
     expect(response.body.summary.accruedInterest).toBeGreaterThan(0);
     expect(response.body.summary.totalOwed).toBe(
@@ -421,10 +530,16 @@ describe('GET /api/loans/:loanId', () => {
     expect(response.status).toBe(200);
     expect(response.body.summary.principal).toBe(10000000000);
     expect(response.body.summary.totalRepaid).toBe(5000000000);
-    // Half the principal repaid -> interest accrues on the remaining 5e9 stroops
-    // over 10 elapsed ledgers, not on the full 1e10 original principal.
-    expect(response.body.summary.accruedInterest).toBe(347222);
-    expect(response.body.summary.totalOwed).toBe(5000000000 + 347222);
+    // Issue #1382: the contract settles an accrual window on every
+    // repayment, so the interest is the sum of two windows:
+    //   [20, 25)  5 ledgers on the full 1e10 principal -> 347222
+    //   [25, 30)  5 ledgers on the remaining principal -> 173617
+    // The repayment of 5e9 is split between principal and interest
+    // (4999826395 / 173605), so the outstanding interest is
+    // 347222 - 173605 + 173617 = 347234 and the remaining principal is
+    // 5000173605.
+    expect(response.body.summary.accruedInterest).toBe(347234);
+    expect(response.body.summary.totalOwed).toBe(5000173605 + 347234);
     expect(response.body.summary.status).toBe('active');
   });
 
@@ -947,5 +1062,24 @@ describe('POST /api/loans/:loanId/liquidate/build', () => {
     expect(response.status).toBe(500);
     expect(response.body.success).toBe(false);
     expect(response.body.message).toBe('Internal server error');
+  });
+});
+
+describe('non-integer loanId returns 400 before any DB lookup', () => {
+  const cases: Array<['get' | 'post', string]> = [
+    ['get', '/api/loans/abc'],
+    ['get', '/api/loans/abc/amortization-schedule'],
+    ['get', '/api/loans/abc/events'],
+    ['post', '/api/loans/abc/contest-default'],
+    ['post', '/api/loans/abc/build-cancel'],
+    ['post', '/api/loans/abc/repay'],
+  ];
+
+  it.each(cases)('%s %s', async (method, path) => {
+    mockedQuery.mockClear();
+    const response = await request(app)[method](path).set(bearer(TEST_BORROWER)).send({});
+
+    expect(response.status).toBe(400);
+    expect(mockedQuery).not.toHaveBeenCalled();
   });
 });

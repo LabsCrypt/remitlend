@@ -1,6 +1,21 @@
 import { query } from '../db/connection.js';
 import logger from '../utils/logger.js';
+import { withAdvisoryLock } from '../db/connection.js';
+import { escapeHtml } from '../utils/escapeHtml.js';
 import type { Response } from 'express';
+import { encryptPiiValue, readPiiValue, type UserProfilePiiRow } from './userProfilePii.js';
+
+export function maskWebhookUrl(rawUrl: string): string {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return '[unsupported-url]';
+    }
+    return url.origin;
+  } catch {
+    return '[invalid-url]';
+  }
+}
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -81,38 +96,39 @@ function buildEmailTemplate(
   type: NotificationType,
   message: string,
 ): { subject: string; html: string } {
+  const safeMessage = escapeHtml(message);
   const templates: Record<NotificationType, { subject: string; html: string }> = {
     loan_approved: {
       subject: 'Your loan has been approved — RemitLend',
-      html: `<h2>Loan Approved</h2><p>${message}</p><p>Log in to view your loan details and repayment schedule.</p>`,
+      html: `<h2>Loan Approved</h2><p>${safeMessage}</p><p>Log in to view your loan details and repayment schedule.</p>`,
     },
     repayment_due: {
       subject: 'Repayment reminder — RemitLend',
-      html: `<h2>Repayment Due Soon</h2><p>${message}</p><p>Please ensure funds are available to avoid a default.</p>`,
+      html: `<h2>Repayment Due Soon</h2><p>${safeMessage}</p><p>Please ensure funds are available to avoid a default.</p>`,
     },
     repayment_confirmed: {
       subject: 'Repayment confirmed — RemitLend',
-      html: `<h2>Repayment Confirmed</h2><p>${message}</p><p>Thank you for your payment.</p>`,
+      html: `<h2>Repayment Confirmed</h2><p>${safeMessage}</p><p>Thank you for your payment.</p>`,
     },
     loan_defaulted: {
       subject: 'Loan default notice — RemitLend',
-      html: `<h2>Loan Defaulted</h2><p>${message}</p><p>Contact support immediately if you believe this is an error.</p>`,
+      html: `<h2>Loan Defaulted</h2><p>${safeMessage}</p><p>Contact support immediately if you believe this is an error.</p>`,
     },
     loan_liquidated: {
       subject: 'Your loan has been liquidated — RemitLend',
-      html: `<h2>Loan Liquidated</h2><p>${message}</p><p>Contact support if you have questions about the outcome.</p>`,
+      html: `<h2>Loan Liquidated</h2><p>${safeMessage}</p><p>Contact support if you have questions about the outcome.</p>`,
     },
     score_changed: {
       subject: 'Your credit score has changed — RemitLend',
-      html: `<h2>Credit Score Update</h2><p>${message}</p><p>Log in to see your updated score and history.</p>`,
+      html: `<h2>Credit Score Update</h2><p>${safeMessage}</p><p>Log in to see your updated score and history.</p>`,
     },
     dispute_opened: {
       subject: 'Loan dispute opened — RemitLend',
-      html: `<h2>Loan Dispute Opened</h2><p>${message}</p><p>Log in to review the dispute.</p>`,
+      html: `<h2>Loan Dispute Opened</h2><p>${safeMessage}</p><p>Log in to review the dispute.</p>`,
     },
     dispute_contested: {
       subject: 'Loan default contested — RemitLend',
-      html: `<h2>Loan Default Contested</h2><p>${message}</p><p>Log in to review the borrower's dispute.</p>`,
+      html: `<h2>Loan Default Contested</h2><p>${safeMessage}</p><p>Log in to review the borrower's dispute.</p>`,
     },
   };
 
@@ -124,22 +140,20 @@ async function sendEmail(email: string, message: string, type?: NotificationType
   const maskedEmail = email.replace(/(.{2}).*(@.*)/, '$1***$2');
 
   if (!fromEmail) {
-    logger.withContext().info('[Email] FROM_EMAIL not set', { email: maskedEmail, message });
+    logger.withContext().info('[Email] FROM_EMAIL not set', { email: maskedEmail, type });
     return;
   }
 
   await ensureSendGrid();
 
   if (!process.env.SENDGRID_API_KEY) {
-    logger
-      .withContext()
-      .info(`[Email] SendGrid not configured. Would send to ${maskedEmail}: ${message}`);
+    logger.withContext().info('[Email] SendGrid not configured', { email: maskedEmail, type });
     return;
   }
 
   const template = type
     ? buildEmailTemplate(type, message)
-    : { subject: 'Notification from RemitLend', html: `<p>${message}</p>` };
+    : { subject: 'Notification from RemitLend', html: `<p>${escapeHtml(message)}</p>` };
 
   try {
     const sgMail = await import('@sendgrid/mail');
@@ -162,9 +176,7 @@ async function sendSMS(phone: string, message: string) {
   const maskedPhone = phone.length > 4 ? '+xx...****' + phone.slice(-2) : '****';
   const twilioClient = await getTwilioClient();
   if (!twilioClient || !process.env.TWILIO_PHONE_NUMBER) {
-    logger
-      .withContext()
-      .warn(`[SMS] Twilio not configured. Would send to ${maskedPhone}`, { message });
+    logger.withContext().warn(`[SMS] Twilio not configured. Would send to ${maskedPhone}`);
     return;
   }
 
@@ -187,6 +199,7 @@ class NotificationService {
   async getNotificationPreferences(userId: string): Promise<NotificationPreferences> {
     const result = await query(
       `SELECT up.email_enabled, up.sms_enabled, up.phone,
+             up.phone_ciphertext, up.phone_gcm_nonce, up.phone_dek_wrapped, up.phone_dek_kek_id,
              unp.per_type_overrides
        FROM user_profiles up
        LEFT JOIN user_notification_preferences unp
@@ -209,7 +222,12 @@ class NotificationService {
     return {
       emailEnabled: Boolean(row.email_enabled),
       smsEnabled: Boolean(row.sms_enabled),
-      phone: (row.phone as string | null) ?? null,
+      phone: await readPiiValue(row as UserProfilePiiRow, 'phone', {
+        recordId: userId,
+        actor: userId,
+        reason: 'notification preferences read by owner',
+        requestId: 'notification-preferences',
+      }),
       perTypeOverrides: (row.per_type_overrides as Record<string, boolean>) ?? {},
     };
   }
@@ -221,20 +239,44 @@ class NotificationService {
       'emailEnabled' | 'smsEnabled' | 'phone' | 'perTypeOverrides'
     >,
   ): Promise<NotificationPreferences> {
+    // The phone number is PII: it is stored as an envelope encrypted
+    // ciphertext and the legacy plaintext column is cleared (#1828).
+    const phone = payload.phone ? await encryptPiiValue(payload.phone) : null;
+
     const result = await query(
-      `UPDATE user_profiles
-       SET email_enabled = $2,
-           sms_enabled = $3,
-           phone = $4
-       WHERE public_key = $1
-       RETURNING email_enabled, sms_enabled, phone`,
-      [userId, payload.emailEnabled, payload.smsEnabled, payload.phone],
+      `INSERT INTO user_profiles (public_key, email_enabled, sms_enabled, phone,
+                                  phone_ciphertext, phone_gcm_nonce, phone_dek_wrapped, phone_dek_kek_id)
+       VALUES ($1, $2, $3, NULL, $4, $5, $6, $7)
+       ON CONFLICT (public_key) DO UPDATE
+       SET email_enabled = EXCLUDED.email_enabled,
+           sms_enabled = EXCLUDED.sms_enabled,
+           phone = NULL,
+           phone_ciphertext = EXCLUDED.phone_ciphertext,
+           phone_gcm_nonce = EXCLUDED.phone_gcm_nonce,
+           phone_dek_wrapped = EXCLUDED.phone_dek_wrapped,
+           phone_dek_kek_id = EXCLUDED.phone_dek_kek_id,
+           updated_at = current_timestamp
+       RETURNING email_enabled, sms_enabled, phone,
+                 phone_ciphertext, phone_gcm_nonce, phone_dek_wrapped, phone_dek_kek_id`,
+      [
+        userId,
+        payload.emailEnabled,
+        payload.smsEnabled,
+        phone?.ciphertext ?? null,
+        phone?.gcm_nonce ?? null,
+        phone?.dek_wrapped ?? null,
+        phone?.dek_kek_id ?? null,
+      ],
     );
 
     const row = result.rows[0] ?? {
       email_enabled: payload.emailEnabled,
       sms_enabled: payload.smsEnabled,
-      phone: payload.phone,
+      phone: null,
+      phone_ciphertext: phone?.ciphertext ?? null,
+      phone_gcm_nonce: phone?.gcm_nonce ?? null,
+      phone_dek_wrapped: phone?.dek_wrapped ?? null,
+      phone_dek_kek_id: phone?.dek_kek_id ?? null,
     };
 
     const perTypeOverrides = payload.perTypeOverrides ?? {};
@@ -250,7 +292,7 @@ class NotificationService {
     return {
       emailEnabled: Boolean(row.email_enabled),
       smsEnabled: Boolean(row.sms_enabled),
-      phone: (row.phone as string | null) ?? null,
+      phone: payload.phone ?? null,
       perTypeOverrides,
     };
   }
@@ -324,9 +366,12 @@ class NotificationService {
   private async notifyUserExternal(userId: string, message: string, type: NotificationType) {
     try {
       const result = await query(
-        `SELECT email, phone, email_enabled, sms_enabled 
-         FROM user_profiles 
-         WHERE public_key = $1`,
+        `SELECT up.email, up.phone, up.email_enabled, up.sms_enabled, unp.per_type_overrides,
+                up.email_ciphertext, up.email_gcm_nonce, up.email_dek_wrapped, up.email_dek_kek_id,
+                up.phone_ciphertext, up.phone_gcm_nonce, up.phone_dek_wrapped, up.phone_dek_kek_id
+         FROM user_profiles up
+         LEFT JOIN user_notification_preferences unp ON unp.user_id = up.public_key
+         WHERE up.public_key = $1`,
         [userId],
       );
 
@@ -334,16 +379,31 @@ class NotificationService {
 
       const user = result.rows[0];
 
-      if (user.email_enabled && user.email) {
-        await sendEmail(user.email, message, type);
+      const overrides = (user.per_type_overrides as Record<string, boolean> | null) ?? {};
+      if (overrides[type] === false) return;
+
+      // The e-mail address and the phone number are envelope encrypted; they
+      // are decrypted here, which is audited in `pii_access_log` (#1828).
+      const piiContext = {
+        recordId: userId,
+        actor: 'notification-service',
+        reason: `send ${type} notification`,
+        requestId: `notification:${userId}`,
+      };
+
+      const email = await readPiiValue(user as UserProfilePiiRow, 'email', piiContext);
+      const phone = await readPiiValue(user as UserProfilePiiRow, 'phone', piiContext);
+
+      if (user.email_enabled && email) {
+        await sendEmail(email, message, type);
       }
 
       // Trigger SMS for critical events: repayment_due, loan_defaulted, and loan_liquidated
       const smsEnabledForType =
         type === 'repayment_due' || type === 'loan_defaulted' || type === 'loan_liquidated';
 
-      if (user.sms_enabled && user.phone && smsEnabledForType) {
-        await sendSMS(user.phone, message);
+      if (user.sms_enabled && phone && smsEnabledForType) {
+        await sendSMS(phone, message);
       }
     } catch (error) {
       logger.withContext().error('Error sending external notifications', { userId, error });
@@ -478,7 +538,7 @@ class NotificationService {
     } else {
       logger.withContext().warn('[Admin] ADMIN_EMAIL not set — logging dispute only', {
         title,
-        message,
+        loanId,
       });
     }
 
@@ -516,7 +576,10 @@ class NotificationService {
           body: JSON.stringify({ text: `[RemitLend] ${title}: ${message}` }),
         });
       } catch (err) {
-        logger.withContext().error('[Admin] Webhook POST failed', { webhookUrl, err });
+        logger.withContext().error('[Admin] Webhook POST failed', {
+          webhookUrl: maskWebhookUrl(webhookUrl),
+          errorName: err instanceof Error ? err.name : 'UnknownError',
+        });
       }
     }
   }
@@ -566,19 +629,30 @@ class NotificationService {
    * @returns The number of deleted notifications.
    */
   async deleteOldNotifications(retentionDays: number): Promise<number> {
+    const batchSize = 500;
+    let totalDeleted = 0;
+
     try {
-      const result = await query(
-        `DELETE FROM notifications
-         WHERE created_at < NOW() - (INTERVAL '1 day' * $1)`,
-        [retentionDays],
-      );
-      const deletedCount = result.rowCount ?? 0;
-      if (deletedCount > 0) {
-        logger.withContext().info(`Notification cleanup completed: ${deletedCount} rows deleted`, {
+      while (true) {
+        const result = await query(
+          `DELETE FROM notifications
+           WHERE ctid IN (
+             SELECT ctid FROM notifications
+             WHERE created_at < NOW() - (INTERVAL '1 day' * $1)
+             LIMIT $2
+           )`,
+          [retentionDays, batchSize],
+        );
+        const deletedCount = result.rowCount ?? 0;
+        totalDeleted += deletedCount;
+        if (deletedCount < batchSize) break;
+      }
+      if (totalDeleted > 0) {
+        logger.withContext().info(`Notification cleanup completed: ${totalDeleted} rows deleted`, {
           retentionDays,
         });
       }
-      return deletedCount;
+      return totalDeleted;
     } catch (error) {
       logger.withContext().error('Error during notification cleanup', {
         error,
@@ -595,22 +669,33 @@ class NotificationService {
    * @returns The number of deleted notifications.
    */
   async deleteReadAndArchived(retentionDays: number): Promise<number> {
+    const batchSize = 500;
+    let totalDeleted = 0;
+
     try {
-      const result = await query(
-        `DELETE FROM notifications
-         WHERE status IN ('read', 'archived')
-           AND created_at < NOW() - (INTERVAL '1 day' * $1)`,
-        [retentionDays],
-      );
-      const deletedCount = result.rowCount ?? 0;
-      if (deletedCount > 0) {
+      while (true) {
+        const result = await query(
+          `DELETE FROM notifications
+           WHERE ctid IN (
+             SELECT ctid FROM notifications
+             WHERE status IN ('read', 'archived')
+               AND created_at < NOW() - (INTERVAL '1 day' * $1)
+             LIMIT $2
+           )`,
+          [retentionDays, batchSize],
+        );
+        const deletedCount = result.rowCount ?? 0;
+        totalDeleted += deletedCount;
+        if (deletedCount < batchSize) break;
+      }
+      if (totalDeleted > 0) {
         logger
           .withContext()
-          .info(`Read/archived notification cleanup completed: ${deletedCount} rows deleted`, {
+          .info(`Read/archived notification cleanup completed: ${totalDeleted} rows deleted`, {
             retentionDays,
           });
       }
-      return deletedCount;
+      return totalDeleted;
     } catch (error) {
       logger.withContext().error('Error during read/archived notification cleanup', {
         error,
@@ -645,6 +730,38 @@ class NotificationService {
 export const notificationService = new NotificationService();
 
 let cleanupInterval: ReturnType<typeof setInterval> | undefined;
+let cleanupRunning = false;
+
+function parsePositiveIntegerEnv(name: string, defaultValue: number): number {
+  const rawValue = process.env[name];
+  if (rawValue === undefined || rawValue.trim() === '') return defaultValue;
+
+  const value = Number(rawValue);
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive integer`);
+  }
+  return value;
+}
+
+let notificationRetentionDays = 90;
+let readNotificationRetentionDays = 30;
+
+async function runNotificationCleanup(): Promise<void> {
+  if (cleanupRunning) {
+    logger.withContext().warn('Notification cleanup is already running; skipping overlapping run.');
+    return;
+  }
+
+  cleanupRunning = true;
+  try {
+    await withAdvisoryLock('remitlend:notification-cleanup', async () => {
+      await notificationService.deleteOldNotifications(notificationRetentionDays);
+      await notificationService.deleteReadAndArchived(readNotificationRetentionDays);
+    });
+  } finally {
+    cleanupRunning = false;
+  }
+}
 
 /**
  * Starts a periodic scheduler to clean up old notifications based on retention policy.
@@ -652,25 +769,23 @@ let cleanupInterval: ReturnType<typeof setInterval> | undefined;
 export function startNotificationCleanupScheduler(): void {
   if (cleanupInterval) return;
 
-  const retentionDays = parseInt(process.env.NOTIFICATION_RETENTION_DAYS || '90', 10);
-  const readRetentionDays = parseInt(process.env.READ_NOTIFICATION_RETENTION_DAYS || '30', 10);
-  const intervalMs = parseInt(
-    process.env.NOTIFICATION_CLEANUP_INTERVAL_MS || String(24 * 60 * 60 * 1000), // Default: 24h
-    10,
+  notificationRetentionDays = parsePositiveIntegerEnv('NOTIFICATION_RETENTION_DAYS', 90);
+  readNotificationRetentionDays = parsePositiveIntegerEnv('READ_NOTIFICATION_RETENTION_DAYS', 30);
+  const intervalMs = parsePositiveIntegerEnv(
+    'NOTIFICATION_CLEANUP_INTERVAL_MS',
+    24 * 60 * 60 * 1000,
   );
 
   // Run once immediately on start to clear any backlog
-  void notificationService.deleteOldNotifications(retentionDays);
-  void notificationService.deleteReadAndArchived(readRetentionDays);
+  void runNotificationCleanup();
 
-  cleanupInterval = setInterval(async () => {
-    await notificationService.deleteOldNotifications(retentionDays);
-    await notificationService.deleteReadAndArchived(readRetentionDays);
+  cleanupInterval = setInterval(() => {
+    void runNotificationCleanup();
   }, intervalMs);
 
   logger.withContext().info('Notification cleanup scheduler started', {
-    retentionDays,
-    readRetentionDays,
+    retentionDays: notificationRetentionDays,
+    readRetentionDays: readNotificationRetentionDays,
     intervalMs,
   });
 }

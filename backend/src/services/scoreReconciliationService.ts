@@ -3,6 +3,7 @@ import { setAbsoluteUserScoresBulk } from './scoresService.js';
 import { sorobanService } from './sorobanService.js';
 import { recordScoreReconciliationRun } from '../middleware/metrics.js';
 import { jobMetricsService } from './jobMetricsService.js';
+import { withAdvisoryLock } from '../db/connection.js';
 import logger from '../utils/logger.js';
 
 interface ActiveBorrowerScoreRow {
@@ -73,34 +74,70 @@ class ScoreReconciliationService {
   }
 
   private async fetchActiveBorrowerScores(): Promise<ActiveBorrowerScoreRow[]> {
-    const result = await query(
-      `
-      WITH active_loans AS (
-        SELECT approved.loan_id, approved.address
-        FROM contract_events approved
-        WHERE approved.event_type = 'LoanApproved'
-          AND approved.loan_id IS NOT NULL
-          AND approved.address IS NOT NULL
-          AND approved.address <> ''
-          AND NOT EXISTS (
-            SELECT 1
-            FROM contract_events e
-            WHERE e.loan_id = approved.loan_id
-              AND e.event_type IN ('LoanRepaid', 'LoanDefaulted')
+    let rows: any[] = [];
+    try {
+      const result = await query(
+        `
+        WITH active_loans AS (
+          SELECT approved.loan_id, approved.address
+          FROM contract_events approved
+          WHERE approved.event_type = 'LoanApproved'
+            AND approved.loan_id IS NOT NULL
+            AND approved.address IS NOT NULL
+            AND approved.address <> ''
+            AND NOT EXISTS (
+              SELECT 1
+              FROM contract_events e
+              WHERE e.loan_id = approved.loan_id
+                AND e.event_type IN ('LoanRepaid', 'LoanDefaulted')
+            )
+        )
+        SELECT DISTINCT
+          a.address,
+          s.score
+        FROM active_loans a
+        LEFT JOIN scores s ON s.borrower = a.address
+        ORDER BY a.address ASC
+        LIMIT $1
+        `,
+        [this.getMaxBorrowersPerRun()],
+      );
+      rows = result.rows;
+    } catch (err: any) {
+      if (err && (err.code === '42703' || String(err.message).includes('does not exist'))) {
+        const fallbackResult = await query(
+          `
+          WITH active_loans AS (
+            SELECT approved.loan_id, approved.address
+            FROM contract_events approved
+            WHERE approved.event_type = 'LoanApproved'
+              AND approved.loan_id IS NOT NULL
+              AND approved.address IS NOT NULL
+              AND approved.address <> ''
+              AND NOT EXISTS (
+                SELECT 1
+                FROM contract_events e
+                WHERE e.loan_id = approved.loan_id
+                  AND e.event_type IN ('LoanRepaid', 'LoanDefaulted')
+              )
           )
-      )
-      SELECT DISTINCT
-        a.address,
-        s.score
-      FROM active_loans a
-      LEFT JOIN scores s ON s.borrower = a.address
-      ORDER BY a.address ASC
-      LIMIT $1
-      `,
-      [this.getMaxBorrowersPerRun()],
-    );
+          SELECT DISTINCT
+            a.address,
+            s.current_score AS score
+          FROM active_loans a
+          LEFT JOIN scores s ON s.user_id = a.address
+          ORDER BY a.address ASC
+          LIMIT $1
+          `,
+          [this.getMaxBorrowersPerRun()],
+        );
+        rows = fallbackResult.rows;
+      } else {
+        throw err;
+      }
+    }
 
-    return result.rows.map((row) => {
+    return rows.map((row) => {
       const record = row as {
         address?: string;
         score?: number | string | null;
@@ -119,7 +156,13 @@ class ScoreReconciliationService {
     const startTime = Date.now();
     const jobName = 'scoreReconciliationService';
 
-    const activeBorrowers = await this.fetchActiveBorrowerScores();
+    let activeBorrowers: ActiveBorrowerScoreRow[];
+    try {
+      activeBorrowers = await this.fetchActiveBorrowerScores();
+    } catch (error) {
+      jobMetricsService.recordFailure(jobName, error as Error | string, Date.now() - startTime);
+      throw error;
+    }
     const batchSize = this.getBatchSize();
     const autoCorrectEnabled = this.isAutoCorrectEnabled();
     const autoCorrectThreshold = this.getAutoCorrectThreshold();
@@ -264,7 +307,9 @@ export function startScoreReconciliationScheduler(): void {
 
     reconciliationInFlight = true;
     try {
-      await scoreReconciliationService.reconcileActiveBorrowerScores();
+      await withAdvisoryLock('remitlend:score-reconciliation', () =>
+        scoreReconciliationService.reconcileActiveBorrowerScores(),
+      );
     } catch (error) {
       logger.withContext().error('Score reconciliation scheduled run failed', { error });
     } finally {

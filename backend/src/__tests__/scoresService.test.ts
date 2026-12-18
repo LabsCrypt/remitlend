@@ -33,7 +33,7 @@ describeIf_scoresService('Scores Service - bulk updates', () => {
 			CREATE TABLE IF NOT EXISTS scores (
 				id SERIAL PRIMARY KEY,
 				borrower VARCHAR(255) UNIQUE NOT NULL,
-				score INTEGER NOT NULL,
+				score INTEGER NOT NULL DEFAULT 500,
 				created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 				updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 			)

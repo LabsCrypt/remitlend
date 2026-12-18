@@ -51,7 +51,14 @@
     "description": "Ver todas tus solicitudes de préstamo, remesas y transacciones en un solo lugar.",
     "notConnected": "Cartera no conectada",
     "connectWalletToViewActivity": "Conecte su cartera para ver su historial de actividad.",
-    "emptyState": "Sin actividad aún. Sus transacciones aparecerán aquí.",
+    "emptyState": {
+      "title": "Aún no hay actividad",
+      "description": "Tu historial de transacciones aparecerá aquí cuando empieces a usar RemitLend."
+    },
+    "errorTitle": "Error al cargar la actividad",
+    "loansError": "No se pudieron cargar los préstamos. Inténtalo de nuevo.",
+    "remittancesError": "No se pudieron cargar las remesas. Inténtalo de nuevo.",
+    "retry": "Reintentar",
     "filters": {
       "all": "Toda la actividad",
       "loan": "Préstamos",
@@ -81,7 +88,9 @@
     "activity": "Actividad",
     "notifications": "Notificaciones",
     "liquidations": "Liquidaciones",
-    "adminDisputes": "Disputas"
+    "adminDisputes": "Disputas",
+    "lend": "Prestar",
+    "profile": "Perfil"
   },
   "Loans": {
     "title": "Préstamos",
@@ -198,7 +207,12 @@
     "payNowOverdue": "Pagar ahora (Vencido)",
     "contactSupport": "Contactar soporte",
     "viewDetails": "Ver detalles",
-    "details": "Detalles"
+    "details": "Detalles",
+    "loanNumber": "Préstamo #{id}",
+    "liquidated": "Liquidado",
+    "liquidatedLabel": "La garantía fue liquidada",
+    "repaymentProgress": "Progreso de reembolso",
+    "repaymentProgressAria": "Progreso de reembolso: {percent}%"
   },
   "AdminDisputes": {
     "eyebrow": "Consola admin",
@@ -303,8 +317,10 @@
     },
     "extension": {
       "title": "Solicitar extensión",
-      "extraLedgers": "Ledgers adicionales",
+      "days": "Duración de la extensión (días)",
       "newDueDate": "Nueva fecha de vencimiento",
+      "fee": "Tarifa de extensión",
+      "feeDisclosure": "El contrato cobra el 1 % del capital pendiente.",
       "submit": "Construir, Firmar y Enviar"
     }
   },
@@ -366,5 +382,31 @@
     "targetContract": "Contrato objetivo",
     "expiresAt": "Expira",
     "timeToExecutable": "Tiempo hasta ejecutable"
+  },
+  "LoanTimeline": {
+    "noEvents": "Aún no hay eventos.",
+    "amount": "Cantidad:",
+    "events": {
+      "LoanRequested": "Solicitud de préstamo",
+      "LoanApproved": "Préstamo aprobado",
+      "LoanRepaid": "Pago realizado",
+      "LoanDefaulted": "Préstamo en incumplimiento",
+      "Seized": "Garantía confiscada"
+    }
+  },
+  "Modal": {
+    "close": "Cerrar modal"
+  },
+  "RepayPage": {
+    "eyebrow": "Portal del Prestatario",
+    "heading": "Repagar Préstamo #{loanId}",
+    "subheading": "Liquidación blockchain en tiempo real para sus pagos.",
+    "amountLabel": "Monto del pago",
+    "decimalsHint": "Hasta {decimals} decimales admitidos.",
+    "submitButton": "Revisar y Repagar",
+    "readyTitle": "Listo para repagar",
+    "cancelledTitle": "Pago cancelado",
+    "cancelledMessage": "Cancelaste el flujo de pago.",
+    "cancelledGuidance": "No se envió ningún pago. Actualiza el monto e inténtalo de nuevo."
   }
 }

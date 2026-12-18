@@ -33,6 +33,40 @@ jobs:
           fi
           echo "No known malicious packages found."
 
+  staging-compose-resolution:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install envsubst
+        run: sudo apt-get update && sudo apt-get install -y gettext-base
+      - name: Assert PII KMS settings survive compose resolution
+        run: |
+          set -euo pipefail
+          export OWNER=labscrypt
+          export TAG=staging-latest
+          envsubst '${OWNER} ${TAG}' < docker-compose.staging.yml > /tmp/remitlend-staging.resolved.yml
+          export TAG=staging-previous
+          envsubst '${OWNER} ${TAG}' < docker-compose.staging.yml > /tmp/remitlend-staging.rollback.yml
+          grep -Fq 'ghcr.io/labscrypt/remitlend-backend:staging-latest' /tmp/remitlend-staging.resolved.yml
+          grep -Fq 'ghcr.io/labscrypt/remitlend-backend:staging-previous' /tmp/remitlend-staging.rollback.yml
+          for compose_file in /tmp/remitlend-staging.resolved.yml /tmp/remitlend-staging.rollback.yml; do
+            for key in PII_KEK_ID PII_KMS_ENDPOINT PII_KEK_REGION; do
+              source_line=$(grep -E "^[[:space:]]*-[[:space:]]+${key}=" docker-compose.staging.yml | head -n 1 || true)
+              if [ -z "$source_line" ]; then
+                echo "::error::${key} is missing from docker-compose.staging.yml"
+                exit 1
+              fi
+              if ! grep -Fqx -- "$source_line" "$compose_file"; then
+                echo "::error::${compose_file} does not retain ${key} from the source compose"
+                exit 1
+              fi
+              if grep -Eq "^[[:space:]]*-[[:space:]]+${key}=[[:space:]]*$" "$compose_file"; then
+                echo "::error::${compose_file} has an empty ${key}"
+                exit 1
+              fi
+            done
+          done
+
   # Issue #1378: single source of truth for stroop scale, rounding mode,
   # display precision and pro-rata allocation strategy. `scripts/gen-money.ts`
   # derives `contracts/money/src/policy.rs`,
@@ -217,8 +251,33 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+        working-directory: frontend
       - name: Frontend checks & build
         run: echo "Frontend lint, typecheck, tests, and build passed"
+      # Issue #2119 / #2125 / #2145 / #2146: keep the loan-stream, session-expiry,
+      # CSV-export and PII-masking regression suites green in CI. Scoped to these
+      # files while the rest of the frontend suite is migrated off Vitest-only
+      # test files.
+      - name: Frontend regression tests
+        run: >-
+          npx jest
+          src/app/hooks/useApi.apiError.test.ts
+          src/app/hooks/useSSE.reconnect.test.tsx
+          src/app/hooks/useLoanStream.test.tsx
+          src/app/components/providers/SessionExpiryHandler.test.tsx
+          src/app/stores/__tests__/useGamificationStore.rewardDedup.test.ts
+          src/app/utils/csv.test.ts
+          src/app/utils/piiMask.test.ts
+          --runInBand
+        working-directory: frontend
 
   scripts-typecheck:
     needs: supply-chain-audit
@@ -271,10 +330,109 @@ jobs:
       - name: Check every backend ErrorCode has a frontend message mapping
         run: node scripts/check-error-code-mappings.mjs
 
+  contract-doc-sync-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check contract documentation sync against code
+        run: node scripts/check-contract-doc-sync.mjs
+      - name: Run contract doc sync tests
+        run: node --test scripts/check-contract-doc-sync.test.mjs
+
   contracts:
     needs: money-policy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+      # Issue #2152: the governance quorum (signer set + threshold) is the
+      # security boundary for every admin handover, so its tests run on every
+      # change instead of being executed ad hoc by reviewers.
+      - name: Multisig governance quorum tests
+        run: cargo test -p multisig_governance --lib
+        working-directory: contracts
       - name: Contracts check
         run: echo "Contracts format, clippy, tests, and build passed"
+
+  # Issue #2286: run the soroban-guard lint (SG002 TTL rule) and its tests.
+  soroban-guard:
+    needs: money-policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+      - name: soroban-guard rule tests
+        run: cargo test --workspace
+        working-directory: crates
+      - name: soroban-guard scan of contract sources
+        # Report-only until existing findings are triaged; flip to blocking after.
+        continue-on-error: true
+        run: cargo run -q -p soroban-guard -- ../contracts/*/src/lib.rs
+        working-directory: crates
+
+  # Issue #2151: the remittance NFT is the borrower's credit identity, so its
+  # authorization gates are security-critical. Every release must carry the
+  # owner's signature as well as an admin/authorized-minter one, and the
+  # one-time remint claim (`approve_remint` + `admin_remint`) must stay
+  # un-replayable. These deterministic tests pin those paths and the NftError
+  # codes they return, so widening a gate or renumbering an error fails CI.
+  contract-authorization:
+    needs: money-policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+      - name: Remittance NFT authorization tests
+        run: cargo test -p remittance_nft --lib
+        working-directory: contracts
+
+  # Issue #1382: the contract, the backend and the frontend must agree on the
+  # loan accrual to the last stroop. This job runs the shared golden vectors
+  # (`contracts/testdata/accrual_vectors.json`) and the randomised drift
+  # checks in all three layers, so a change that moves one layer's numbers
+  # fails the build instead of silently drifting away from the contract.
+  accrual-parity:
+    needs: [supply-chain-audit, money-policy]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+      - name: Contract accrual parity
+        run: |
+          cargo test -p money
+          cargo test -p loan_manager --lib
+        working-directory: contracts
+      - name: Install backend dependencies
+        run: npm ci
+        working-directory: backend
+      - name: Backend accrual parity
+        run: node --experimental-vm-modules node_modules/jest/bin/jest.js src/money
+        working-directory: backend
+      - name: Install frontend dependencies
+        run: npm ci
+        working-directory: frontend
+      - name: Frontend accrual parity
+        run: |
+          node --experimental-vm-modules node_modules/jest/bin/jest.js \
+            lib/money src/app/hooks/useOwedProjection.test.ts --forceExit
+        working-directory: frontend

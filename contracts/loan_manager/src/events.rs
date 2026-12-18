@@ -21,6 +21,7 @@
 //! | `InterestRateUpdated` | `("InterestRateUpdated",)` | `(old_rate: u32, new_rate: u32)` |
 //! | `DefaultTermUpdated` | `("DefaultTermUpdated",)` | `(old_term: u32, new_term: u32)` |
 //! | `LoanDefaulted` | `("LoanDefaulted", loan_id: u32)` | `borrower: Address` |
+//! | `LoanDefaultReversed` | `("LoanDefaultReversed", loan_id: u32)` | `borrower: Address` |
 //! | `TermLimitsUpdated` | `("TermLimitsUpdated",)` | `(min_term: u32, max_term: u32)` |
 //! | `RateOracleUpdated` | `("RateOracleUpdated",)` | `(old_oracle: Option<Address>, new_oracle: Address)` |
 //! | `CollateralReturned` | `("CollateralReturned", borrower: Address, loan_id: u32)` | `amount: i128` |
@@ -40,8 +41,11 @@
 //! | `MinRateBpsUpdated` | `("MinRateBpsUpdated", admin: Address)` | `(old_rate: u32, new_rate: u32)` |
 //! | `MaxRateBpsUpdated` | `("MaxRateBpsUpdated", admin: Address)` | `(old_rate: u32, new_rate: u32)` |
 //! | `LoanPurged` | `("LoanPurged",)` | `loan_id: u32` |
+//! | `accrue` | `("accrue", loan_id: u32)` | `(index: i128, index_delta: i128, interest_delta: i128, residual: i128)` |
+//! | `batch_receipt` | `("batch_receipt", batch_id: BytesN<32>)` | `Vec<(loan_id: u32, ItemStatus)>` |
 
-use soroban_sdk::{symbol_short, Address, Env, String, Symbol};
+use soroban_sdk::{symbol_short, Address, BytesN, Env, String, Symbol, Vec};
+use crate::{ItemStatus, LoanManager};
 
 /// Emits event when a borrower requests a new loan.
 ///
@@ -61,8 +65,6 @@ pub fn loan_requested(env: &Env, loan_id: u32, borrower: Address, amount: i128) 
 /// A single call to `approve_loan` in `lib.rs` emits **two** events:
 /// 1. `LoanApproved` (emitted here with loan terms and interest rate)
 /// 2. `LoanApprv` (emitted by [`loan_approved_by_admin`] with admin and borrower address)
-///
-/// Indexers should de-duplicate or reconcile both events.
 ///    Indexers should de-duplicate or reconcile both events.
 pub fn loan_approved(
     env: &Env,
@@ -203,6 +205,16 @@ pub fn default_term_updated(env: &Env, old_term: u32, new_term: u32) {
 /// - **Data**: `borrower: Address`
 pub fn loan_defaulted(env: &Env, loan_id: u32, borrower: Address) {
     let topics = (Symbol::new(env, "LoanDefaulted"), loan_id);
+    env.events().publish(topics, borrower);
+}
+
+/// Emits event when an administratively disputed default is reversed and the
+/// loan is reinstated (#1803).
+///
+/// - **Topics**: `("LoanDefaultReversed", loan_id: u32)`
+/// - **Data**: `borrower: Address`
+pub fn loan_default_reversed(env: &Env, loan_id: u32, borrower: Address) {
+    let topics = (Symbol::new(env, "LoanDefaultReversed"), loan_id);
     env.events().publish(topics, borrower);
 }
 
@@ -398,4 +410,149 @@ pub fn max_rate_bps_updated(env: &Env, admin: Address, old_rate: u32, new_rate: 
 pub fn loan_purged(env: &Env, loan_id: u32) {
     let topics = (Symbol::new(env, "LoanPurged"),);
     env.events().publish(topics, loan_id);
+}
+
+/// Emits event when a loan's interest window is accrued.
+///
+/// The payload carries everything an indexer needs to reproduce the window
+/// off-chain: the loan's cumulative accrual index, the index delta of the
+/// window, the interest the window produced and the sub-stroop residual
+/// that was carried into the next window (#1382).
+///
+/// - **Topics**: `("accrue", loan_id: u32)`
+/// - **Data**: `(index: i128, index_delta: i128, interest_delta: i128, residual: i128)`
+pub fn accrue(
+    env: &Env,
+    loan_id: u32,
+    index: i128,
+    index_delta: i128,
+    interest_delta: i128,
+    residual: i128,
+) {
+    let topics = (Symbol::new(env, "accrue"), loan_id);
+    env.events()
+        .publish(topics, (index, index_delta, interest_delta, residual));
+}
+
+/// Emits a single receipt for an idempotent batch operation (#1375).
+///
+/// Exactly one receipt is published per accepted batch. It lets the indexer
+/// reconcile the authoritative per-item outcome (`Applied` / `Skipped` /
+/// `Reverted`) instead of guessing from individual state-change events or from
+/// whether a transaction appeared on-chain.
+///
+/// - **Topics**: `("batch_receipt", batch_id: BytesN<32>)`
+/// - **Data**: `Vec<(loan_id: u32, ItemStatus)>`
+pub fn batch_receipt(
+    env: &Env,
+    batch_id: BytesN<32>,
+    outcomes: Vec<(u32, ItemStatus)>,
+) {
+    let topics = (Symbol::new(env, "batch_receipt"), batch_id);
+    env.events().publish(topics, outcomes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::{testutils::Address as _, testutils::Events, FromVal};
+
+    #[test]
+    fn loan_requested_schema_preserves_indexed_field_order() {
+        let env = Env::default();
+        let borrower = Address::generate(&env);
+
+       
+       let contract_id = env.register(LoanManager, ());
+        env.as_contract(&contract_id, || {
+            loan_requested(&env, 7, borrower.clone(), 12_345);
+         });
+
+        let event = env.events().all().get(0).unwrap();
+        assert_eq!(event.1.len(), 3);
+        assert_eq!(
+            Symbol::from_val(&env, &event.1.get(0).unwrap()),
+            Symbol::new(&env, "LoanRequested")
+        );
+        assert_eq!(u32::from_val(&env, &event.1.get(1).unwrap()), 7);
+        assert_eq!(Address::from_val(&env, &event.1.get(2).unwrap()), borrower);
+        assert_eq!(i128::from_val(&env, &event.2), 12_345);
+    }
+
+    #[test]
+    fn rejection_and_cancellation_keep_their_distinct_payload_layouts() {
+        let env = Env::default();
+        let borrower = Address::generate(&env);
+        let reason = String::from_str(&env, "manual review failed");
+
+        let contract_id = env.register(LoanManager, ());
+        env.as_contract(&contract_id, || {
+            loan_rejected(&env, 9, reason.clone());
+            loan_cancelled(&env, borrower.clone(), 9);
+         });
+
+        let events = env.events().all();
+        let rejected = events.get(0).unwrap();
+        assert_eq!(rejected.1.len(), 2);
+        assert_eq!(
+            Symbol::from_val(&env, &rejected.1.get(0).unwrap()),
+            Symbol::new(&env, "LoanRejected")
+        );
+        assert_eq!(u32::from_val(&env, &rejected.1.get(1).unwrap()), 9);
+        assert_eq!(String::from_val(&env, &rejected.2), reason);
+
+        let cancelled = events.get(1).unwrap();
+        assert_eq!(cancelled.1.len(), 2);
+        assert_eq!(
+            Symbol::from_val(&env, &cancelled.1.get(0).unwrap()),
+            Symbol::new(&env, "LoanCancelled")
+        );
+        assert_eq!(
+            Address::from_val(&env, &cancelled.1.get(1).unwrap()),
+            borrower
+        );
+        assert_eq!(u32::from_val(&env, &cancelled.2), 9);
+    }
+
+    #[test]
+    fn approval_schema_preserves_maximum_width_field_values() {
+        let env = Env::default();
+        let borrower = Address::generate(&env);
+
+     let contract_id = env.register(LoanManager, ());
+       env.as_contract(&contract_id, || {
+             loan_approved(&env, u32::MAX, borrower.clone(), u32::MAX, u32::MAX);
+       });
+
+        let event = env.events().all().get(0).unwrap();
+        assert_eq!(event.1.len(), 3);
+        assert_eq!(
+            Symbol::from_val(&env, &event.1.get(0).unwrap()),
+            Symbol::new(&env, "LoanApproved")
+        );
+        assert_eq!(u32::from_val(&env, &event.1.get(1).unwrap()), u32::MAX);
+        assert_eq!(Address::from_val(&env, &event.1.get(2).unwrap()), borrower);
+        assert_eq!(<(u32, u32)>::from_val(&env, &event.2), (u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    fn admin_approval_keeps_legacy_short_symbol_and_topic_order() {
+        let env = Env::default();
+        let admin = Address::generate(&env);
+        let borrower = Address::generate(&env);
+
+       let contract_id = env.register(LoanManager, ());
+      env.as_contract(&contract_id, || {
+           loan_approved_by_admin(&env, admin.clone(), 11, borrower.clone());
+        });
+        
+        let event = env.events().all().get(0).unwrap();
+        assert_eq!(event.1.len(), 2);
+        assert_eq!(
+            Symbol::from_val(&env, &event.1.get(0).unwrap()),
+            symbol_short!("LoanApprv")
+        );
+        assert_eq!(Address::from_val(&env, &event.1.get(1).unwrap()), admin);
+        assert_eq!(<(u32, Address)>::from_val(&env, &event.2), (11, borrower));
+    }
 }

@@ -23,6 +23,25 @@ const PROPOSAL_TTL_SECONDS: u64 = 604_800;
 /// With the default TTL of 7 days this allows delays up to ~6 days 23 h 59 min.
 const MAX_TIMELOCK_SECONDS: u64 = PROPOSAL_TTL_SECONDS - 1;
 
+/// Instance-storage TTL threshold: re-extend the contract instance whenever
+/// fewer than this many ledgers remain (~1 day at ~5 s/ledger).
+///
+/// Soroban does **not** bump instance TTL automatically on invocation, so all
+/// of the contract's state — admin, targets, proposal counter and the pending
+/// transfer — is at risk of archival unless every state-touching entrypoint
+/// and view extends it explicitly via `bump_instance_ttl`.
+const INSTANCE_TTL_THRESHOLD: u32 = 17_280;
+
+/// Instance-storage TTL bump: extend the contract instance to this many
+/// ledgers (~30 days at ~5 s/ledger).
+///
+/// This deliberately covers far more than `PROPOSAL_TTL_SECONDS`
+/// (7 days = 120_960 ledgers), so a proposal can sit untouched for its full
+/// TTL with no other calls touching the contract and still be finalized or
+/// expired before the instance entry is archived (#1143). It stays well
+/// within the network `max_entry_ttl`.
+const INSTANCE_TTL_BUMP: u32 = 518_400;
+
 // ─── Storage keys ─────────────────────────────────────────────────────────────
 
 const KEY_ADMIN: Symbol = symbol_short!("ADMIN");
@@ -33,6 +52,10 @@ const KEY_TARGET: Symbol = symbol_short!("TARGET");
 const KEY_TARGETS: Symbol = symbol_short!("TARGETS");
 const KEY_LAST_CANCELLED_AT: Symbol = symbol_short!("CANCEL_AT");
 const KEY_PROPOSAL_COUNT: Symbol = symbol_short!("COUNT");
+const KEY_UPGRADE: Symbol = symbol_short!("UPGRADE");
+/// Last consumed execution nonce, keyed per caller. Enforces application-level
+/// idempotency on the state-mutating execution path (#1375).
+const KEY_EXEC_NONCE: Symbol = symbol_short!("EX_NONCE");
 
 const REPROPOSAL_COOLDOWN_SECONDS: u64 = 3600; // 1 hour
 const CURRENT_VERSION: u32 = 1;
@@ -42,26 +65,79 @@ const CURRENT_VERSION: u32 = 1;
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum GovernanceError {
+    /// Returned by `initialize` when the contract has already been initialized
+    /// (i.e. `KEY_ADMIN` is already present in instance storage).
     AlreadyInitialized = 4001,
+    /// Returned by any admin-gated entry point when the contract has not yet
+    /// been initialized (no admin stored under `KEY_ADMIN`).
     NotInitialized = 4002,
+    /// Returned by `initialize` when the supplied `targets` vector is empty,
+    /// and by `read_targets` when neither `KEY_TARGETS` nor the legacy
+    /// `KEY_TARGET` key holds a target address.
     TargetNotSet = 4003,
+    /// Returned when an operation requires a pending admin transfer but none
+    /// is stored under `KEY_PENDING` (e.g. `approve_transfer`,
+    /// `finalize_admin_transfer`, `cancel_admin_transfer`,
+    /// `emergency_cancel_proposal`, `expire_proposal`, and the pending-transfer
+    /// view helpers).
     NoPendingTransfer = 4004,
+    /// Returned by `propose_admin_transfer` when an existing proposal is still
+    /// `Active` and has not been cancelled, finalized, or expired.
     TransferAlreadyPending = 4005,
+    /// Returned by `propose_admin_transfer` when `threshold` exceeds
+    /// `signers.len()`.
     ThresholdExceedsSignerCount = 4006,
+    /// Returned by `propose_admin_transfer` when `threshold` is less than 1.
     ThresholdTooLow = 4007,
+    /// Returned by `propose_admin_transfer` when `signers.len()` exceeds
+    /// `MAX_SIGNERS` (20).
     TooManySigners = 4008,
+    /// Returned by `approve_transfer` when the caller is not one of the
+    /// proposal's designated signers.
     SignerNotAllowed = 4009,
+    /// Returned by `finalize_admin_transfer` when the current ledger timestamp
+    /// is still before the proposal's `executable_after` timelock.
     TimelockNotElapsed = 4010,
+    /// Returned by `finalize_admin_transfer` when the number of recorded
+    /// approvals is below the proposal's `threshold`.
     ThresholdNotMet = 4011,
+    /// Returned by `propose_admin_transfer` when `delay_seconds` is less than
+    /// `MIN_TIMELOCK_SECONDS` (86_400).
     DelayTooShort = 4012,
+    /// Returned by `propose_admin_transfer` when `delay_seconds` exceeds
+    /// `MAX_TIMELOCK_SECONDS` (`PROPOSAL_TTL_SECONDS - 1`).
     DelayTooLong = 4021,
+    /// Returned by `propose_admin_transfer` when the supplied `signers` vector
+    /// is empty.
     EmptySignerList = 4013,
+    /// Returned by `propose_admin_transfer` when the last cancellation was less
+    /// than `REPROPOSAL_COOLDOWN_SECONDS` (3600) ago.
     ReproposalCooldownActive = 4015,
+    /// Returned by `finalize_admin_transfer` when the current ledger timestamp
+    /// is at or past `proposed_at + PROPOSAL_TTL_SECONDS`.
     ProposalExpired = 4016,
+    /// Returned by `expire_proposal` when the proposal's TTL has not yet
+    /// elapsed.
     ProposalNotExpired = 4017,
+    /// Returned by `emergency_cancel_proposal` when the supplied `proposal_id`
+    /// does not match the stored pending proposal's `id`.
     ProposalIdMismatch = 4018,
+    /// Returned by `approve_transfer`, `finalize_admin_transfer`, and
+    /// `expire_proposal` when the stored proposal's status is not `Active`
+    /// (e.g. it has already been cancelled).
     ProposalNotActive = 4019,
+    /// Returned by `propose_admin_transfer` when the `signers` vector contains
+    /// the same address more than once.
     DuplicateSigner = 4020,
+    /// Returned by `approve_upgrade` and `upgrade` when no upgrade has been
+    /// proposed via `propose_upgrade`.
+    NoPendingUpgrade = 4022,
+    /// Returned by `upgrade` when the supplied hash differs from the proposed one.
+    UpgradeHashMismatch = 4023,
+    /// Returned when an execution nonce has already been consumed (or is not
+    /// the next expected value), preventing replay of an authorized execution
+    /// across the cross-layer ledger (#1375).
+    NonceReused = 4024,
 }
 
 /// Status of a pending admin transfer proposal.
@@ -94,10 +170,24 @@ pub struct PendingTransfer {
     pub status: ProposalStatus,
 }
 
+/// A pending contract upgrade, gated by the same quorum + timelock rules as
+/// admin transfers.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PendingUpgrade {
+    pub wasm_hash: BytesN<32>,
+    pub signers: Vec<Address>,
+    pub threshold: u32,
+    pub executable_after: u64,
+    pub approvals: Map<Address, bool>,
+    pub proposed_at: u64,
+}
+
 /// Emitted when a transfer is proposed.
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct AdminTransferProposedEvent {
+    pub proposal_id: u32,
     pub proposed_admin: Address,
     pub signers: Vec<Address>,
     pub threshold: u32,
@@ -110,6 +200,7 @@ pub struct AdminTransferProposedEvent {
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct AdminTransferFinalizedEvent {
+    pub proposal_id: u32,
     pub new_admin: Address,
     pub finalized_by: Address,
     pub approval_count: u32,
@@ -120,6 +211,7 @@ pub struct AdminTransferFinalizedEvent {
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct AdminTransferCancelledEvent {
+    pub proposal_id: u32,
     pub cancelled_by: Address,
     pub timestamp: u64,
 }
@@ -149,6 +241,7 @@ pub struct ProposalApprovedEvent {
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct ProposalExpiredEvent {
+    pub proposal_id: u32,
     pub expired_by: Address,
     pub proposal_timestamp: u64,
     pub expiry_timestamp: u64,
@@ -161,6 +254,17 @@ pub struct GovernanceContract;
 
 #[contractimpl]
 impl GovernanceContract {
+    // ── TTL ───────────────────────────────────────────────────────────────────
+
+    /// Extend the contract instance TTL so the admin, targets and any pending
+    /// proposal are not archived while the contract sits idle. Called from
+    /// every state-touching entrypoint and every view (#1143).
+    fn bump_instance_ttl(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_BUMP);
+    }
+
     // ── Initialization ────────────────────────────────────────────────────────
 
     /// Initialize the governance contract.
@@ -183,16 +287,109 @@ impl GovernanceContract {
         env.storage().instance().set(&KEY_TARGETS, &targets);
         env.storage().instance().set(&KEY_VERSION, &CURRENT_VERSION);
         env.storage().instance().set(&KEY_PROPOSAL_COUNT, &0u32);
+        Self::bump_instance_ttl(&env);
         Ok(())
     }
 
     pub fn version(env: Env) -> u32 {
+        Self::bump_instance_ttl(&env);
         env.storage().instance().get(&KEY_VERSION).unwrap_or(0)
     }
 
+    /// Propose a WASM upgrade. It can only be applied via `upgrade` once
+    /// `threshold` signers have approved and the timelock has elapsed.
+    /// A new proposal replaces any previous one (approvals reset).
+    pub fn propose_upgrade(
+        env: Env,
+        new_wasm_hash: BytesN<32>,
+        signers: Vec<Address>,
+        threshold: u32,
+        delay_seconds: u64,
+    ) -> Result<(), GovernanceError> {
+        Self::bump_instance_ttl(&env);
+        Self::read_admin(&env)?.require_auth();
+
+        if signers.is_empty() {
+            return Err(GovernanceError::EmptySignerList);
+        }
+        if signers.len() > MAX_SIGNERS {
+            return Err(GovernanceError::TooManySigners);
+        }
+        for (i, s) in signers.iter().enumerate() {
+            if signers.iter().skip(i + 1).any(|x| x == s) {
+                return Err(GovernanceError::DuplicateSigner);
+            }
+        }
+        if threshold < 1 {
+            return Err(GovernanceError::ThresholdTooLow);
+        }
+        if threshold > signers.len() {
+            return Err(GovernanceError::ThresholdExceedsSignerCount);
+        }
+        if delay_seconds < MIN_TIMELOCK_SECONDS {
+            return Err(GovernanceError::DelayTooShort);
+        }
+        if delay_seconds > MAX_TIMELOCK_SECONDS {
+            return Err(GovernanceError::DelayTooLong);
+        }
+
+        let now = env.ledger().timestamp();
+        let pending = PendingUpgrade {
+            wasm_hash: new_wasm_hash,
+            signers,
+            threshold,
+            executable_after: now.saturating_add(delay_seconds),
+            approvals: Map::new(&env),
+            proposed_at: now,
+        };
+        env.storage().instance().set(&KEY_UPGRADE, &pending);
+        Ok(())
+    }
+
+    /// Record a signer approval for the pending upgrade.
+    pub fn approve_upgrade(env: Env, signer: Address) -> Result<(), GovernanceError> {
+        Self::bump_instance_ttl(&env);
+        signer.require_auth();
+
+        let mut pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&KEY_UPGRADE)
+            .ok_or(GovernanceError::NoPendingUpgrade)?;
+        if !pending.signers.iter().any(|s| s == signer) {
+            return Err(GovernanceError::SignerNotAllowed);
+        }
+        pending.approvals.set(signer, true);
+        env.storage().instance().set(&KEY_UPGRADE, &pending);
+        Ok(())
+    }
+
+    /// Apply a previously proposed upgrade. Requires admin auth, a matching
+    /// proposal, an elapsed timelock and the signer quorum.
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), GovernanceError> {
+        Self::bump_instance_ttl(&env);
         let admin = Self::read_admin(&env)?;
         admin.require_auth();
+
+        let pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&KEY_UPGRADE)
+            .ok_or(GovernanceError::NoPendingUpgrade)?;
+        if pending.wasm_hash != new_wasm_hash {
+            return Err(GovernanceError::UpgradeHashMismatch);
+        }
+        let now = env.ledger().timestamp();
+        if now < pending.executable_after {
+            return Err(GovernanceError::TimelockNotElapsed);
+        }
+        if now >= pending.proposed_at.saturating_add(PROPOSAL_TTL_SECONDS) {
+            return Err(GovernanceError::ProposalExpired);
+        }
+        if pending.approvals.len() < pending.threshold {
+            return Err(GovernanceError::ThresholdNotMet);
+        }
+        env.storage().instance().remove(&KEY_UPGRADE);
 
         let old_version = Self::version(env.clone());
         let new_version = old_version.saturating_add(1);
@@ -204,6 +401,38 @@ impl GovernanceContract {
 
         env.deployer().update_current_contract_wasm(new_wasm_hash);
         Ok(())
+    }
+
+    /// Idempotent execution of a previously proposed, quorum-approved upgrade
+    /// (#1375).
+    ///
+    /// This is the nonce-guarded counterpart to [`Self::upgrade`]. The caller
+    /// must supply the next monotonic `nonce` for their address; a replayed or
+    /// out-of-order nonce is rejected with `NonceReused` before any state is
+    /// mutated. Because each caller tracks an independent sequence, one
+    /// caller's nonce cannot block another's. Existing `upgrade` callers stay
+    /// source-compatible.
+    pub fn execute(
+        env: Env,
+        caller: Address,
+        new_wasm_hash: BytesN<32>,
+        nonce: u64,
+    ) -> Result<(), GovernanceError> {
+        Self::bump_instance_ttl(&env);
+        caller.require_auth();
+
+        let nonce_key = (KEY_EXEC_NONCE, caller);
+        let last: u64 = env.storage().instance().get(&nonce_key).unwrap_or(0);
+        let expected = last
+            .checked_add(1)
+            .ok_or(GovernanceError::NonceReused)?;
+        if nonce != expected {
+            return Err(GovernanceError::NonceReused);
+        }
+        env.storage().instance().set(&nonce_key, &nonce);
+        Self::bump_instance_ttl(&env);
+
+        Self::upgrade(env, new_wasm_hash)
     }
 
     // ── Propose ───────────────────────────────────────────────────────────────
@@ -222,6 +451,7 @@ impl GovernanceContract {
         threshold: u32,
         delay_seconds: u64,
     ) -> Result<(), GovernanceError> {
+        Self::bump_instance_ttl(&env);
         let admin = Self::read_admin(&env)?;
         admin.require_auth();
 
@@ -308,6 +538,7 @@ impl GovernanceContract {
         env.events().publish(
             (symbol_short!("GovProp"), admin.clone()),
             AdminTransferProposedEvent {
+                proposal_id,
                 proposed_admin,
                 signers,
                 threshold,
@@ -326,6 +557,7 @@ impl GovernanceContract {
     /// Idempotent — calling twice from the same signer records one approval.
     /// Soroban's require_auth guarantees the caller genuinely controls `signer`.
     pub fn approve_transfer(env: Env, signer: Address) -> Result<(), GovernanceError> {
+        Self::bump_instance_ttl(&env);
         signer.require_auth();
 
         let mut pending: PendingTransfer = env
@@ -379,6 +611,7 @@ impl GovernanceContract {
     /// and have this governance contract as its current admin. The new admin
     /// then completes the handover by calling accept_admin on each target.
     pub fn finalize_admin_transfer(env: Env, caller: Address) -> Result<(), GovernanceError> {
+        Self::bump_instance_ttl(&env);
         caller.require_auth();
 
         let pending: PendingTransfer = env
@@ -431,12 +664,10 @@ impl GovernanceContract {
         env.storage().instance().remove(&KEY_PENDING);
         env.storage().instance().set(&KEY_ADMIN, &new_admin);
 
-        // Update the last cancelled/proposal timestamp to enforce reproposal cooldown
-        env.storage().instance().set(&KEY_LAST_CANCELLED_AT, &now);
-
         env.events().publish(
             (symbol_short!("GovFin"), new_admin.clone()),
             AdminTransferFinalizedEvent {
+                proposal_id: pending.id,
                 new_admin,
                 finalized_by: caller,
                 approval_count,
@@ -453,6 +684,7 @@ impl GovernanceContract {
     /// requires this contract's auth, which only it can provide by invoking
     /// the call itself.
     pub fn accept_target_admins(env: Env) -> Result<(), GovernanceError> {
+        Self::bump_instance_ttl(&env);
         Self::read_admin(&env)?.require_auth();
 
         let accept_fn = Symbol::new(&env, "accept_admin");
@@ -467,6 +699,7 @@ impl GovernanceContract {
     /// Cancel a pending transfer. Only the current admin may do this.
     /// After cancellation the process must restart from propose_admin_transfer.
     pub fn cancel_admin_transfer(env: Env) -> Result<(), GovernanceError> {
+        Self::bump_instance_ttl(&env);
         let admin = Self::read_admin(&env)?;
         admin.require_auth();
 
@@ -490,6 +723,7 @@ impl GovernanceContract {
         env.events().publish(
             (symbol_short!("GovCncl"), admin.clone()),
             AdminTransferCancelledEvent {
+                proposal_id: pending.id,
                 cancelled_by: admin,
                 timestamp: env.ledger().timestamp(),
             },
@@ -504,6 +738,7 @@ impl GovernanceContract {
         proposal_id: u32,
         reason: Option<soroban_sdk::String>,
     ) -> Result<(), GovernanceError> {
+        Self::bump_instance_ttl(&env);
         let admin = Self::read_admin(&env)?;
         admin.require_auth();
 
@@ -548,6 +783,7 @@ impl GovernanceContract {
     /// Anyone can call this function once the proposal has passed its TTL.
     /// This cleans up stale proposals and allows new ones to be created.
     pub fn expire_proposal(env: Env, caller: Address) -> Result<(), GovernanceError> {
+        Self::bump_instance_ttl(&env);
         caller.require_auth();
 
         let pending: PendingTransfer = env
@@ -572,6 +808,7 @@ impl GovernanceContract {
         env.events().publish(
             (symbol_short!("GovExp"), caller.clone()),
             ProposalExpiredEvent {
+                proposal_id: pending.id,
                 expired_by: caller,
                 proposal_timestamp: pending.proposed_at,
                 expiry_timestamp: now,
@@ -583,18 +820,22 @@ impl GovernanceContract {
     // ── Views ─────────────────────────────────────────────────────────────────
 
     pub fn get_current_admin(env: Env) -> Result<Address, GovernanceError> {
+        Self::bump_instance_ttl(&env);
         Self::read_admin(&env)
     }
 
     pub fn get_admin(env: Env) -> Result<Address, GovernanceError> {
+        Self::bump_instance_ttl(&env);
         Self::read_admin(&env)
     }
 
     pub fn get_targets(env: Env) -> Result<Vec<Address>, GovernanceError> {
+        Self::bump_instance_ttl(&env);
         Self::read_targets(&env)
     }
 
     pub fn get_pending_transfer(env: Env) -> Result<PendingTransfer, GovernanceError> {
+        Self::bump_instance_ttl(&env);
         env.storage()
             .instance()
             .get(&KEY_PENDING)
@@ -602,10 +843,12 @@ impl GovernanceContract {
     }
 
     pub fn get_pending(env: Env) -> Option<PendingTransfer> {
+        Self::bump_instance_ttl(&env);
         env.storage().instance().get(&KEY_PENDING)
     }
 
     pub fn has_pending_transfer(env: Env) -> bool {
+        Self::bump_instance_ttl(&env);
         if let Some(pending) = env
             .storage()
             .instance()
@@ -618,17 +861,22 @@ impl GovernanceContract {
     }
 
     pub fn get_approval_count(env: Env) -> Result<u32, GovernanceError> {
+        Self::bump_instance_ttl(&env);
         let pending: PendingTransfer = env
             .storage()
             .instance()
             .get(&KEY_PENDING)
             .ok_or(GovernanceError::NoPendingTransfer)?;
+        if pending.status != ProposalStatus::Active {
+            return Err(GovernanceError::NoPendingTransfer);
+        }
         Ok(pending.approvals.len())
     }
 
     /// Returns seconds remaining until the timelock expires.
     /// Returns 0 if already elapsed or no pending transfer exists.
     pub fn get_timelock_remaining(env: Env) -> u64 {
+        Self::bump_instance_ttl(&env);
         match env
             .storage()
             .instance()
@@ -636,6 +884,9 @@ impl GovernanceContract {
         {
             None => 0,
             Some(p) => {
+                if p.status != ProposalStatus::Active {
+                    return 0;
+                }
                 let now = env.ledger().timestamp();
                 if now >= p.executable_after {
                     0
@@ -647,6 +898,7 @@ impl GovernanceContract {
     }
 
     pub fn get_proposal_count(env: Env) -> u32 {
+        Self::bump_instance_ttl(&env);
         env.storage()
             .instance()
             .get(&KEY_PROPOSAL_COUNT)
@@ -654,29 +906,41 @@ impl GovernanceContract {
     }
 
     pub fn get_signers(env: Env) -> Result<Vec<Address>, GovernanceError> {
+        Self::bump_instance_ttl(&env);
         let pending: PendingTransfer = env
             .storage()
             .instance()
             .get(&KEY_PENDING)
             .ok_or(GovernanceError::NoPendingTransfer)?;
+        if pending.status != ProposalStatus::Active {
+            return Err(GovernanceError::NoPendingTransfer);
+        }
         Ok(pending.signers)
     }
 
     pub fn get_threshold(env: Env) -> Result<u32, GovernanceError> {
+        Self::bump_instance_ttl(&env);
         let pending: PendingTransfer = env
             .storage()
             .instance()
             .get(&KEY_PENDING)
             .ok_or(GovernanceError::NoPendingTransfer)?;
+        if pending.status != ProposalStatus::Active {
+            return Err(GovernanceError::NoPendingTransfer);
+        }
         Ok(pending.threshold)
     }
 
     pub fn has_approved(env: Env, signer: Address) -> Result<bool, GovernanceError> {
+        Self::bump_instance_ttl(&env);
         let pending: PendingTransfer = env
             .storage()
             .instance()
             .get(&KEY_PENDING)
             .ok_or(GovernanceError::NoPendingTransfer)?;
+        if pending.status != ProposalStatus::Active {
+            return Err(GovernanceError::NoPendingTransfer);
+        }
         Ok(pending.approvals.get(signer).unwrap_or(false))
     }
 

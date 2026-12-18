@@ -51,7 +51,14 @@
     "description": "View all your loan requests, remittances, and transactions in one place.",
     "notConnected": "Wallet Not Connected",
     "connectWalletToViewActivity": "Connect your wallet to view your activity history.",
-    "emptyState": "No activity yet. Your transactions will appear here.",
+    "emptyState": {
+      "title": "No activity yet",
+      "description": "Your transaction history will appear here once you start using RemitLend."
+    },
+    "errorTitle": "Error loading activity",
+    "loansError": "Failed to load loans. Please retry.",
+    "remittancesError": "Failed to load remittances. Please retry.",
+    "retry": "Retry",
     "filters": {
       "all": "All Activity",
       "loan": "Loans",
@@ -81,7 +88,9 @@
     "activity": "Activity",
     "notifications": "Notifications",
     "liquidations": "Liquidations",
-    "adminDisputes": "Disputes"
+    "adminDisputes": "Disputes",
+    "lend": "Lend",
+    "profile": "Profile"
   },
   "Loans": {
     "title": "Loans",
@@ -198,7 +207,12 @@
     "payNowOverdue": "Pay Now (Overdue)",
     "contactSupport": "Contact Support",
     "viewDetails": "View Details",
-    "details": "Details"
+    "details": "Details",
+    "loanNumber": "Loan #{id}",
+    "liquidated": "Liquidated",
+    "liquidatedLabel": "Collateral was liquidated",
+    "repaymentProgress": "Repayment Progress",
+    "repaymentProgressAria": "Repayment progress: {percent}%"
   },
   "AdminDisputes": {
     "eyebrow": "Admin Review",
@@ -303,8 +317,10 @@
     },
     "extension": {
       "title": "Request extension",
-      "extraLedgers": "Additional ledgers",
+      "days": "Extension duration (days)",
       "newDueDate": "New due date",
+      "fee": "Extension fee",
+      "feeDisclosure": "The contract charges 1% of the remaining principal.",
       "submit": "Build, Sign & Submit"
     }
   },
@@ -366,5 +382,31 @@
     "targetContract": "Target contract",
     "expiresAt": "Expires at",
     "timeToExecutable": "Time to executable"
+  },
+  "LoanTimeline": {
+    "noEvents": "No events yet.",
+    "amount": "Amount:",
+    "events": {
+      "LoanRequested": "Loan requested",
+      "LoanApproved": "Loan approved",
+      "LoanRepaid": "Repayment made",
+      "LoanDefaulted": "Loan defaulted",
+      "Seized": "Collateral seized"
+    }
+  },
+  "Modal": {
+    "close": "Close modal"
+  },
+  "RepayPage": {
+    "eyebrow": "Borrower Portal",
+    "heading": "Repay Loan #{loanId}",
+    "subheading": "Real-time blockchain settlement for your loan repayments.",
+    "amountLabel": "Repayment amount",
+    "decimalsHint": "Up to {decimals} decimal places supported.",
+    "submitButton": "Review & Repay",
+    "readyTitle": "Ready to repay",
+    "cancelledTitle": "Repayment cancelled",
+    "cancelledMessage": "You cancelled the repayment flow.",
+    "cancelledGuidance": "No payment was submitted. Update the amount and try again."
   }
 }

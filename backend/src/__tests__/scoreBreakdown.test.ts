@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 
 // Mock the database connection module before any other imports
 jest.unstable_mockModule('../db/connection.js', () => ({
+  withAdvisoryLock: async (_key: string, fn: () => Promise<unknown>) => fn(),
   query: jest.fn(),
   getClient: jest.fn(),
   withTransaction: jest.fn(),
@@ -71,7 +72,7 @@ describe('GET /api/score/:userId/breakdown', () => {
     mockedQuery.mockResolvedValueOnce({
       rows: [
         {
-          current_score: 720,
+          score: 720,
           total_loans: 5,
           repaid_count: 4,
           defaulted_count: 0,
@@ -116,6 +117,41 @@ describe('GET /api/score/:userId/breakdown', () => {
     expect(response.body.breakdown.repaidLate).toBe(1);
     expect(response.body.breakdown.defaulted).toBe(0);
     expect(response.body.history).toHaveLength(3);
+  });
+
+  it('aggregates the current score so a user without a scores row still gets their event stats', async () => {
+    mockedQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          score: 500,
+          total_loans: 2,
+          repaid_count: 1,
+          defaulted_count: 0,
+          total_repaid: 250,
+          on_time_count: 1,
+          late_count: 0,
+          avg_repayment_ledgers: 8640,
+        },
+      ],
+      command: 'SELECT',
+      rowCount: 1,
+      oid: 0,
+      fields: [],
+    });
+    mockedQuery.mockResolvedValueOnce({
+      rows: [{ event_type: 'LoanRepaid', ledger_closed_at: '2026-03-01T10:00:00Z' }],
+      command: 'SELECT',
+      rowCount: 1,
+      oid: 0,
+      fields: [],
+    });
+
+    await request(app).get('/api/score/newuser/breakdown').set(bearer('newuser'));
+
+    // Without an aggregate the CTE yields 0 rows and the CROSS JOINs below
+    // discard every computed statistic (#141).
+    const breakdownSql = String(mockedQuery.mock.calls[0][0]);
+    expect(breakdownSql).toMatch(/current_score_cte AS \(\s*SELECT COALESCE\(MAX\(score\), 500\)/);
   });
 
   it('should return default values for a user with no history', async () => {

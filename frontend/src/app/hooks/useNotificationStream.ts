@@ -1,61 +1,27 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useUserStore, type UserStore } from "../stores/useUserStore";
 import { queryKeys, type AppNotification } from "./useApi";
+import { useSSE } from "./useSSE";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
+
+type NotificationPayload =
+  | AppNotification
+  | { type: "init"; notifications: AppNotification[] };
 
 /**
  * Connects to the SSE /api/notifications/stream endpoint and pushes new
  * notifications into the TanStack Query cache so the UI updates immediately.
  *
- * Uses fetch + ReadableStream to support custom Authorization header.
+ * Built on top of the shared {@link useSSE} hook so reconnect/backoff/fallback
+ * behaviour is identical to the loan and credit-score streams.
  */
 export function useNotificationStream() {
   const queryClient = useQueryClient();
   const token = useUserStore((s: UserStore) => s.authToken);
-  const retryDelay = useRef(1_000);
-  const abortControllerRef = useRef<AbortController | null>(null);
-  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    if (!token) return;
-
-    let cancelled = false;
-
-    async function connect() {
-      if (cancelled) return;
-
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
-      }
-
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
-
-      try {
-        const url = `${API_URL}/api/notifications/stream`;
-        const response = await fetch(url, {
-          method: "GET",
-          credentials: "include",
-          headers: {
-            Accept: "text/event-stream",
-            Authorization: `Bearer ${token}`,
-          },
-          signal: controller.signal,
-        });
-
-        if (!response.ok) {
-          throw new Error(`SSE connect failed (${response.status})`);
-        }
-
-        if (!response.body) {
-          throw new Error("SSE response body missing");
-        }
-
-        retryDelay.current = 1_000; // reset backoff on successful connect
 
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -136,24 +102,30 @@ export function useNotificationStream() {
           return;
         }
 
-        if (!cancelled) {
-          const delay = Math.min(retryDelay.current, 30_000);
-          retryDelay.current = Math.min(delay * 2, 30_000);
-          timeoutRef.current = setTimeout(connect, delay);
+        const newNotif = payload as AppNotification;
+        if (existing.notifications.some((n) => n.id === newNotif.id)) {
+          return existing;
         }
-      }
-    }
 
-    connect();
+        const notifications = [newNotif, ...existing.notifications];
+        return {
+          notifications,
+          unreadCount: existing.unreadCount + (newNotif.read ? 0 : 1),
+        };
+      },
+    );
+  };
 
-    return () => {
-      cancelled = true;
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
-      }
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-      }
-    };
-  }, [token, queryClient]);
+  // Fallback: re-fetch the notifications list via REST when SSE is down.
+  const onFallbackPoll = () => {
+    queryClientRef.current.invalidateQueries({
+      queryKey: queryKeys.notifications.all(),
+    });
+  };
+
+  useSSE<NotificationPayload>({
+    url,
+    onMessage,
+    onFallbackPoll,
+  });
 }

@@ -19,6 +19,28 @@ pub fn withdraw(env: &Env, provider: Address, token: Address, amount: i128, shar
     env.events().publish(topics, (amount, shares_burned));
 }
 
+/// Emitted *in addition to* `Withdraw` when a provider exits through the
+/// emergency path (`emergency_withdraw`), which deliberately bypasses both the
+/// pause flag and the withdrawal cooldown.
+///
+/// The normal `Withdraw` event is still emitted by `redeem_shares` so that
+/// existing indexers keep seeing the exit; this extra signal lets monitoring
+/// and indexers distinguish an emergency exit — one that happened while paused
+/// or before the cooldown elapsed — from an ordinary withdrawal (#1142).
+///
+/// **Topics**: `(EmergencyWithdraw, provider, token)`
+/// **Data**: `(amount, shares_burned)`
+pub fn emergency_withdraw(
+    env: &Env,
+    provider: Address,
+    token: Address,
+    amount: i128,
+    shares_burned: i128,
+) {
+    let topics = (Symbol::new(env, "EmergencyWithdraw"), provider, token);
+    env.events().publish(topics, (amount, shares_burned));
+}
+
 /// Emitted when yield is explicitly distributed to the pool, increasing the share price.
 ///
 /// **Topics**: `(YieldDistributed, token)`
@@ -26,7 +48,6 @@ pub fn withdraw(env: &Env, provider: Address, token: Address, amount: i128, shar
 ///
 /// Increments `TotalYieldDistributed` storage for the token and updates `total_managed_assets`,
 /// raising the share price for all existing holders.
-#[allow(dead_code)]
 pub fn yield_distributed(env: &Env, token: Address, amount: i128) {
     if amount > 0 {
         let total = env
@@ -131,4 +152,44 @@ pub fn price_updated(
     let topics = (Symbol::new(env, "PriceUpdated"), token);
     env.events()
         .publish(topics, (ledger_seq, total_managed_assets, total_shares));
+}
+
+/// Emitted when total outstanding debt is adjusted for a token.
+///
+/// **Topics**: `(OutstandingAdjusted, token)`
+/// **Data**: `(delta, new_total)`
+pub fn outstanding_adjusted(env: &Env, token: Address, delta: i128, new_total: i128) {
+    let topics = (Symbol::new(env, "OutstandingAdjusted"), token);
+    env.events().publish(topics, (delta, new_total));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Events as _};
+    use soroban_sdk::{Env, FromVal};
+
+    #[test]
+    fn test_outstanding_adjusted_event_schema() {
+        let env = Env::default();
+        let token = Address::generate(&env);
+
+        let contract_id = env.register(crate::LendingPool, ());
+        env.as_contract(&contract_id, || {
+            outstanding_adjusted(&env, token.clone(), 500, 1500);
+        });
+
+        let events = env.events().all();
+        let event = events.get(0).unwrap();
+
+        assert_eq!(event.1.len(), 2);
+        assert_eq!(
+            Symbol::from_val(&env, &event.1.get(0).unwrap()),
+            Symbol::new(&env, "OutstandingAdjusted")
+        );
+        assert_eq!(Address::from_val(&env, &event.1.get(1).unwrap()), token);
+        let (delta, new_total) = <(i128, i128)>::from_val(&env, &event.2);
+        assert_eq!(delta, 500);
+        assert_eq!(new_total, 1500);
+    }
 }
