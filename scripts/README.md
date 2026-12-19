@@ -25,7 +25,7 @@ SECRET_KEY=S... npx ts-node deploy.ts testnet
 ## Configuration
 
 - `deploy-config.json`: Contains network RPC URLs, passphrase, and initial contract parameters. References canonical `*.optimized.wasm` paths.
-- `.env`: (Optional) Can store `SECRET_KEY`, `RPC_URL`, etc.
+- `.env`: (Optional) Can store `SECRET_KEY` and, to override the deploy config, `DEPLOY_CONFIG_PATH`, `SOROBAN_RPC_URL` and `SOROBAN_NETWORK_PASSPHRASE` (see `docs/ENVIRONMENT.md`).
 
 ## Canonical Artifacts & WASM Optimization
 
