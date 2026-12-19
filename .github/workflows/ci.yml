@@ -296,6 +296,9 @@ jobs:
       - name: Type check deploy scripts
         run: npm run typecheck
         working-directory: scripts
+      - name: Run deploy script tests
+        run: npm test
+        working-directory: scripts
 
   e2e:
     needs: [supply-chain-audit, frontend]

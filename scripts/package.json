@@ -13,7 +13,8 @@
     "check:contract-doc-sync": "node check-contract-doc-sync.mjs",
     "test:deploy": "tsx deploy.test.ts",
     "test:deploy-env": "tsx deploy-env.test.ts",
-    "test": "npm run test:env-docs && npm run test:deploy && npm run test:deploy-env",
+    "test:deploy-resume": "tsx --test deploy-resume.test.ts",
+    "test": "npm run test:env-docs && npm run test:deploy && npm run test:deploy-env && npm run test:deploy-resume && npm run test:contract-doc-sync",
     "money:property-test": "tsx money-property-test.ts"
   },
   "dependencies": {
