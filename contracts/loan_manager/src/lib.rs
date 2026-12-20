@@ -25,32 +25,11 @@ pub trait RateOracleInterface {
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum PoolError {
-    AlreadyInitialized = 1,
-    NotInitialized = 2,
-    ContractPaused = 3,
-    InvalidAmount = 4,
-    PoolSizeExceeded = 5,
-    InsufficientBalance = 6,
-    InsufficientLiquidity = 7,
-    InvalidMaxPoolSize = 9,
-    NoProposedAdmin = 10,
-    CooldownTooLong = 11,
-    MinSharesNotMet = 12,
-    MinAssetsNotMet = 13,
-    ZeroShares = 14,
-    WithdrawalCooldownActive = 15,
-}
-
-#[contractclient(name = "PoolClient")]
-pub trait LendingPoolInterface {
-    fn is_paused(env: Env) -> bool;
-    fn pool_balance(env: Env, token: Address) -> i128;
-    fn adjust_outstanding(env: Env, token: Address, delta: i128) -> Result<(), PoolError>;
+    fn adjust_outstanding(env: Env, token: Address, delta: i128);
     fn distribute_yield(env: Env, from: Address, token: Address, amount: i128);
     fn disburse_loan(env: Env, token: Address, borrower: Address, amount: i128);
-    fn record_loss(env: Env, token: Address, amount: i128) -> Result<(), PoolError>;
-    fn record_recovery(env: Env, token: Address, amount: i128) -> Result<(), PoolError>;
+    fn record_loss(env: Env, token: Address, amount: i128) -> Result<(), ()>;
+    fn record_recovery(env: Env, token: Address, amount: i128) -> Result<(), ()>;
 }
 
 mod accrual;
