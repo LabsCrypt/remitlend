@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { signTransaction } from "@stellar/freighter-api";
+import { useWallet } from "../providers/WalletProvider";
 import { Modal } from "../ui/Modal";
 import { Input } from "../ui/Input";
 import { Button } from "../ui/Button";
@@ -57,6 +57,7 @@ export function ExtensionLoanModal({
 }: ExtensionLoanModalProps) {
   const isWalletConnected = useWalletStore(selectIsWalletConnected);
   const walletAddress = useWalletStore(selectWalletAddress);
+  const { signTransaction } = useWallet();
   const toast = useContractToast();
 
   const [extensionDays, setExtensionDays] = useState(1);
@@ -93,17 +94,11 @@ export function ExtensionLoanModal({
         extraLedgers: extensionDays * 17280,
       });
 
-      const signResult = await signTransaction(built.unsignedTxXdr, {
+      const signedTxXdr = await signTransaction(built.unsignedTxXdr, {
         networkPassphrase: built.networkPassphrase,
       });
 
-      if (signResult.error) {
-        throw new Error(
-          typeof signResult.error === "string" ? signResult.error : "Failed to sign transaction",
-        );
-      }
-
-      const submitted = await submitLoanTransaction(signResult.signedTxXdr);
+      const submitted = await submitLoanTransaction(signedTxXdr);
       if (submitted.status !== "SUCCESS") {
         throw new Error("Transaction failed");
       }
@@ -129,7 +124,16 @@ export function ExtensionLoanModal({
   }
 
   return (
-    <Modal isOpen={isOpen} onClose={onClose} title={title} className="max-w-xl">
+    <Modal
+      isOpen={isOpen}
+      onClose={() => {
+        if (!isSubmitting) {
+          onClose();
+        }
+      }}
+      title={title}
+      className="max-w-xl"
+    >
       <div className="space-y-5">
         <Input
           label={daysLabel}
