@@ -63,8 +63,17 @@ export function TransactionPreviewModal({
     }
   }, [isOpen]);
 
+  // While a transaction is being signed or submitted, Escape, a backdrop
+  // click and the close button must not dismiss the modal: closing it
+  // mid-flight loses progress and invites a duplicate submission.
+  const handleClose = React.useCallback(() => {
+    if (!isLoading) {
+      onClose();
+    }
+  }, [isLoading, onClose]);
+
   return (
-    <Modal isOpen={isOpen} onClose={onClose} title="Review Transaction" className="max-w-2xl">
+    <Modal isOpen={isOpen} onClose={handleClose} title="Review Transaction" className="max-w-2xl">
       <div className="space-y-6">
         {/* Network Badge */}
         <div className="flex items-center justify-between">
