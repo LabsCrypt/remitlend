@@ -4,6 +4,7 @@ import { query } from '../db/connection.js';
 import { SCORES_TABLE } from '../db/scoresTable.js';
 import { sorobanService } from '../services/sorobanService.js';
 import { fromStroops, MoneyError } from '../money/decimal.js';
+import { cacheService } from '../services/cacheService.js';
 
 /**
  * `contract_events.amount` is a Postgres `NUMERIC` column holding an integer
@@ -25,6 +26,12 @@ function parseEventAmountStroops(raw: string | null | undefined): bigint {
 
 export const getRemittanceHistory = asyncHandler(async (req: Request, res: Response) => {
   const { userId } = req.params;
+  const cacheKey = `remittance:history:${userId}`;
+  const cached = await cacheService.get<unknown>(cacheKey);
+  if (cached) {
+    res.json(cached);
+    return;
+  }
 
   // 1. Fetch current score from database
   const scoreResult = await query(
@@ -122,12 +129,24 @@ export const getRemittanceHistory = asyncHandler(async (req: Request, res: Respo
     }
   }
 
-  res.json({
+  const payload = {
+    success: true,
     userId,
-    score,
-    streak,
-    history,
-  });
+    data: {
+      score,
+      streak,
+      history,
+      key_factors: {
+        remittance_streak: streak > 0 ? 'Positive' : 'Neutral',
+        repayment_consistency: history.some((h) => h.status === 'Defaulted')
+          ? 'Negative'
+          : 'Positive',
+        total_remittance_volume: history.length > 0 ? 'Verified' : 'No data',
+      },
+    },
+  };
+  await cacheService.set(cacheKey, payload, 300);
+  res.json(payload);
 });
 
 export const simulatePayment = asyncHandler(async (req: Request, res: Response) => {
