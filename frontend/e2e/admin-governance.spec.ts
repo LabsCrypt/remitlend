@@ -21,6 +21,22 @@ test("admin can view pending governance proposal", async ({ page }) => {
     );
   });
 
+  await page.route("**/auth/verify", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        data: {
+          id: "admin",
+          email: "admin@example.com",
+          walletAddress: "GADMIN",
+          role: "admin",
+          kycVerified: true,
+        },
+      }),
+    });
+  });
+
   await page.route("**/admin/governance/pending", async (route) => {
     await route.fulfill({
       status: 200,
