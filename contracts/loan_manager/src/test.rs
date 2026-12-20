@@ -1,3 +1,5 @@
+extern crate std;
+
 use crate::{DataKey, Loan, LoanError, LoanManager, LoanManagerClient, LoanStatus};
 use lending_pool::{LendingPool, LendingPoolClient};
 use remittance_nft::{RemittanceNFT, RemittanceNFTClient};

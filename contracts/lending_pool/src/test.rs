@@ -1,3 +1,5 @@
+extern crate std;
+
 use crate::{events, LendingPool, LendingPoolClient};
 use soroban_sdk::testutils::storage::Persistent as _;
 use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};

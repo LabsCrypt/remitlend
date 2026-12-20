@@ -1,3 +1,5 @@
+extern crate std;
+
 use super::*;
 use soroban_sdk::{
     contract, contractimpl, testutils::Address as _, testutils::Events as _,
