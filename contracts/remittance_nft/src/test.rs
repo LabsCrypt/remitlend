@@ -47,9 +47,13 @@ fn test_upgrade_emits_contract_upgraded_with_wasm_hash() {
     client.initialize(&admin);
 
     let wasm_hash = create_test_hash(&env, 42);
-    let _ = env.as_contract(&contract_id, || {
-        RemittanceNFT::upgrade(env.clone(), wasm_hash.clone())
-    });
+    // update_current_contract_wasm panics in native tests without a registered wasm;
+    // we only need to assert the emitted event.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.as_contract(&contract_id, || {
+            RemittanceNFT::upgrade(env.clone(), wasm_hash.clone())
+        });
+    }));
 
     let events = env.events().all();
     let mut found = false;

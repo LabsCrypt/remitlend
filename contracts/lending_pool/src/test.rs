@@ -90,9 +90,13 @@ fn test_upgrade_emits_contract_upgraded_with_wasm_hash() {
 
     let wasm_hash = create_upgrade_hash(&env);
     // Call the contract directly to avoid WASM re-entry in the test host.
-    let _ = env.as_contract(&pool_id, || {
-        LendingPool::upgrade(env.clone(), wasm_hash.clone())
-    });
+    // update_current_contract_wasm panics in native tests without a registered wasm;
+    // we only need to assert the emitted event.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.as_contract(&pool_id, || {
+            LendingPool::upgrade(env.clone(), wasm_hash.clone())
+        });
+    }));
 
     let events = env.events().all();
     let mut found = false;

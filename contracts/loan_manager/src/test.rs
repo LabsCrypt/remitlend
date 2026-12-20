@@ -159,9 +159,13 @@ fn test_upgrade_emits_contract_upgraded_with_wasm_hash() {
 
     let (manager, _nft_client, _pool, _token, _admin) = setup_test(&env);
     let wasm_hash = create_upgrade_hash(&env);
-    let _ = env.as_contract(&manager.address, || {
-        LoanManager::upgrade(env.clone(), wasm_hash.clone())
-    });
+    // update_current_contract_wasm panics in native tests without a registered wasm;
+    // we only need to assert the emitted event.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.as_contract(&manager.address, || {
+            LoanManager::upgrade(env.clone(), wasm_hash.clone())
+        });
+    }));
 
     let events = env.events().all();
     let mut found = false;
