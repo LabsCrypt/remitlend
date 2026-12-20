@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useVerifySession } from "./useApi";
 import { useUserStore } from "../stores/useUserStore";
@@ -28,6 +28,21 @@ export function useAdminGuard() {
   const router = useRouter();
   const user = useUserStore((state) => state.user);
   const token = useUserStore((state) => state.authToken);
+
+  // The user store is created with `skipHydration` (#2301), so on a hard page
+  // load the persisted token is not available until the provider rehydrates it
+  // after mount. Until then "no token" means "not loaded yet", not "signed
+  // out": redirecting here would bounce every direct visit to an admin URL.
+  const [hydrated, setHydrated] = useState(() => useUserStore.persist?.hasHydrated?.() ?? true);
+  useEffect(() => {
+    const persist = useUserStore.persist;
+    if (!persist || persist.hasHydrated()) {
+      setHydrated(true);
+      return;
+    }
+    return persist.onFinishHydration(() => setHydrated(true));
+  }, []);
+
   const session = useVerifySession({ enabled: Boolean(token) });
 
   // Authorization must come from the server-verified session only.
@@ -41,16 +56,15 @@ export function useAdminGuard() {
   // landed yet. The store role prevents a brief spinner for known admins, but
   // it does not influence isAdmin.
   const storeRole = user?.role;
-  const isChecking = Boolean(token) && !sessionRole && session.isLoading && !storeRole;
-
-  const hasHydrated = useUserStore.persist?.hasHydrated?.() ?? true;
+  const isChecking =
+    !hydrated || (Boolean(token) && !sessionRole && session.isLoading && !storeRole);
 
   useEffect(() => {
-    if (!hasHydrated) return;
+    if (!hydrated) return;
     if (!token || (!isChecking && !isAdmin)) {
       router.replace("/");
     }
-  }, [hasHydrated, isAdmin, isChecking, router, token]);
+  }, [hydrated, isAdmin, isChecking, router, token]);
 
   return { isAdmin, isChecking };
 }

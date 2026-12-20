@@ -6,7 +6,7 @@ test("admin can view pending governance proposal", async ({ page }) => {
       "remitlend-user",
       JSON.stringify({
         state: {
-          authToken: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJhZG1pbiIsImV4cCI6OTk5OTk5OTk5OX0.sig",
+          authToken: "mock-admin-token",
           isAuthenticated: true,
           user: {
             id: "admin",
@@ -21,18 +21,15 @@ test("admin can view pending governance proposal", async ({ page }) => {
     );
   });
 
+  // The admin guard authorizes from the server-verified session only (#2265),
+  // so the mocked store role alone no longer unlocks the page.
   await page.route("**/auth/verify", async (route) => {
     await route.fulfill({
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
-        data: {
-          id: "admin",
-          email: "admin@example.com",
-          walletAddress: "GADMIN",
-          role: "admin",
-          kycVerified: true,
-        },
+        success: true,
+        data: { valid: true, role: "admin", publicKey: "GADMIN" },
       }),
     });
   });
@@ -63,5 +60,5 @@ test("admin can view pending governance proposal", async ({ page }) => {
   await page.goto("/en/admin/governance");
   await expect(page.getByRole("heading", { name: /governance console/i })).toBeVisible();
   await expect(page.getByText("proposal-1")).toBeVisible();
-  await expect(page.getByText("1/2")).toBeVisible();
+  await expect(page.getByText(/1\/2\s+approvals/i)).toBeVisible();
 });
