@@ -845,10 +845,7 @@ impl LoanManager {
             .get::<DataKey, Address>(&DataKey::LendingPool)
             .expect("lending pool not set");
         let pool_client = PoolClient::new(env, &lending_pool);
-        pool_client
-            .try_record_recovery(token, &amount)
-            .unwrap()
-            .expect("pool record_recovery failed");
+        pool_client.record_recovery(token, &amount);
     }
 
     fn borrower_loan_count(env: &Env, borrower: &Address) -> u32 {
