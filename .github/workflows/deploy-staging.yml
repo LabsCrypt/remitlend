@@ -44,8 +44,10 @@ jobs:
           for img in backend frontend; do
             REPO=ghcr.io/${{ env.OWNER_LC }}/remitlend-${img}
             if docker pull ${REPO}:staging-latest; then
-              docker tag ${REPO}:staging-latest ${REPO}:staging-previous || true
-              docker push ${REPO}:staging-previous || true
+              docker tag ${REPO}:staging-latest ${REPO}:staging-previous
+              docker push ${REPO}:staging-previous
+            else
+              echo "No existing ${REPO}:staging-latest image found; skipping backup (likely first deploy)."
             fi
           done
 
