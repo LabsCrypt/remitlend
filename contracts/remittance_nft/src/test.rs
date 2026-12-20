@@ -584,8 +584,8 @@ fn test_decrease_score_never_raises_a_sub_minimum_score() {
     let client = RemittanceNFTClient::new(&env, &contract_id);
 
     client.initialize(&admin);
-    // `mint` clamps to MIN_CREDIT_SCORE, so drive the score below the floor via
-    // the reachable adjustment path (legacy `Score` state can also be sub-300).
+    // `mint` and `apply_score_delta` clamp to MIN_CREDIT_SCORE, so seed a
+    // sub-floor score directly in storage (e.g. legacy state).
     client.mint(
         &user,
         &300,
@@ -594,7 +594,12 @@ fn test_decrease_score_never_raises_a_sub_minimum_score() {
         &create_test_commitment(&env, 1),
         &None,
     );
-    client.apply_score_delta(&user, &-100, &None);
+    env.as_contract(&contract_id, || {
+        let key = DataKey::Metadata(user.clone());
+        let mut metadata: RemittanceMetadata = env.storage().persistent().get(&key).unwrap();
+        metadata.score = 200;
+        env.storage().persistent().set(&key, &metadata);
+    });
     assert_eq!(client.get_score(&user), 200);
 
     client.decrease_score(&user, &50, &None);
