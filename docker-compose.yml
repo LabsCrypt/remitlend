@@ -19,6 +19,11 @@ services:
     restart: always
     ports:
       - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
 
   backend:
@@ -38,7 +43,7 @@ services:
       db:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:3001/health || exit 1"]
       interval: 10s
@@ -54,7 +59,8 @@ services:
       - NEXT_PUBLIC_API_URL=http://localhost:3001 # Client-side URL
       - API_URL=http://backend:3001 # Server-side URL
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:

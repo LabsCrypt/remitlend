@@ -1,5 +1,8 @@
 name: Load Test
 
+permissions:
+  contents: read
+
 # The baseline script load-tests authenticated endpoints, so it needs a JWT.
 # Required repository secrets (Settings -> Secrets and variables -> Actions):
 #
