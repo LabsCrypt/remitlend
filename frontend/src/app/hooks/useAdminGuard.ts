@@ -43,11 +43,14 @@ export function useAdminGuard() {
   const storeRole = user?.role;
   const isChecking = Boolean(token) && !sessionRole && session.isLoading && !storeRole;
 
+  const hasHydrated = useUserStore.persist?.hasHydrated?.() ?? true;
+
   useEffect(() => {
+    if (!hasHydrated) return;
     if (!token || (!isChecking && !isAdmin)) {
       router.replace("/");
     }
-  }, [isAdmin, isChecking, router, token]);
+  }, [hasHydrated, isAdmin, isChecking, router, token]);
 
   return { isAdmin, isChecking };
 }
