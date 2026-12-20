@@ -369,6 +369,8 @@ jobs:
           node-version: 22
       - name: Check every backend ErrorCode has a frontend message mapping
         run: node scripts/check-error-code-mappings.mjs
+      - name: Run error code mappings unit tests
+        run: node --test scripts/check-error-code-mappings.test.mjs
 
   contract-doc-sync-check:
     runs-on: ubuntu-latest
