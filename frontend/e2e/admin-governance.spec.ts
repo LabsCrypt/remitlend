@@ -21,6 +21,19 @@ test("admin can view pending governance proposal", async ({ page }) => {
     );
   });
 
+  // The admin guard authorizes from the server-verified session only (#2265),
+  // so the mocked store role alone no longer unlocks the page.
+  await page.route("**/auth/verify", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        success: true,
+        data: { valid: true, role: "admin", publicKey: "GADMIN" },
+      }),
+    });
+  });
+
   await page.route("**/admin/governance/pending", async (route) => {
     await route.fulfill({
       status: 200,
@@ -47,5 +60,5 @@ test("admin can view pending governance proposal", async ({ page }) => {
   await page.goto("/en/admin/governance");
   await expect(page.getByRole("heading", { name: /governance console/i })).toBeVisible();
   await expect(page.getByText("proposal-1")).toBeVisible();
-  await expect(page.getByText("1/2")).toBeVisible();
+  await expect(page.getByText(/1\/2\s+approvals/i)).toBeVisible();
 });
