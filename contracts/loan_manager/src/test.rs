@@ -7162,7 +7162,8 @@ fn test_process_defaults_batch_rejects_non_admin() {
     let batch_id = BytesN::from_array(&env, &[7u8; 32]);
     let loan_ids = soroban_sdk::Vec::new(&env);
 
-    let res = manager.try_process_defaults_batch(&non_admin, &batch_id, &loan_ids, &1, &100);
+    let nonce = env.ledger().sequence() as u64 + 1;
+    let res = manager.try_process_defaults_batch(&non_admin, &batch_id, &loan_ids, &nonce, &100);
     assert_eq!(res, Err(Ok(LoanError::Unauthorized)));
 }
 
@@ -7176,7 +7177,8 @@ fn test_approve_loans_batch_rejects_non_admin() {
     let batch_id = BytesN::from_array(&env, &[8u8; 32]);
     let loan_ids = soroban_sdk::Vec::new(&env);
 
-    let res = manager.try_approve_loans_batch(&non_admin, &batch_id, &loan_ids, &1, &100);
+    let nonce = env.ledger().sequence() as u64 + 1;
+    let res = manager.try_approve_loans_batch(&non_admin, &batch_id, &loan_ids, &nonce, &100);
     assert_eq!(res, Err(Ok(LoanError::Unauthorized)));
 }
 
@@ -7207,7 +7209,8 @@ fn test_process_defaults_batch_rejects_non_admin_with_skipped_loan() {
     let mut loan_ids = soroban_sdk::Vec::new(&env);
     loan_ids.push_back(loan_id);
 
-    let res = manager.try_process_defaults_batch(&non_admin, &batch_id, &loan_ids, &1, &100);
+    let nonce = env.ledger().sequence() as u64 + 1;
+    let res = manager.try_process_defaults_batch(&non_admin, &batch_id, &loan_ids, &nonce, &100);
     assert_eq!(res, Err(Ok(LoanError::Unauthorized)));
 }
 
@@ -7238,6 +7241,7 @@ fn test_approve_loans_batch_rejects_non_admin_with_skipped_loan() {
     let mut loan_ids = soroban_sdk::Vec::new(&env);
     loan_ids.push_back(loan_id);
 
-    let res = manager.try_approve_loans_batch(&non_admin, &batch_id, &loan_ids, &1, &100);
+    let nonce = env.ledger().sequence() as u64 + 1;
+    let res = manager.try_approve_loans_batch(&non_admin, &batch_id, &loan_ids, &nonce, &100);
     assert_eq!(res, Err(Ok(LoanError::Unauthorized)));
 }
