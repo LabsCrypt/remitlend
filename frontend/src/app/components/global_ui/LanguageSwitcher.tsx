@@ -1,6 +1,6 @@
 "use client";
 
-import { useLocale } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { usePathname, useRouter } from "next/navigation";
 import { ChangeEvent, useTransition } from "react";
 import { Languages } from "lucide-react";
@@ -8,6 +8,7 @@ import { Languages } from "lucide-react";
 export function LanguageSwitcher() {
   const [isPending, startTransition] = useTransition();
   const locale = useLocale();
+  const t = useTranslations("Settings");
   const router = useRouter();
   const pathname = usePathname();
 
@@ -26,6 +27,7 @@ export function LanguageSwitcher() {
       <Languages className="h-4 w-4 text-zinc-500 dark:text-zinc-400" />
       <select
         defaultValue={locale}
+        aria-label={t("selectLanguage")}
         disabled={isPending}
         onChange={onSelectChange}
         className="bg-transparent text-sm font-medium text-zinc-900 focus:outline-none dark:text-zinc-50 appearance-none cursor-pointer"

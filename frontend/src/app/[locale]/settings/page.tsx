@@ -133,12 +133,18 @@ function Toggle({
 
 function ProfileSection() {
   const user = useUserStore(selectUser);
+  const updateUser = useUserStore((s) => s.updateUser);
   const [displayName, setDisplayName] = useState(user?.id ?? "");
   const [email, setEmail] = useState(user?.email ?? "");
   const [saved, setSaved] = useState(false);
 
   const handleSave = () => {
-    // In real impl: call PATCH /api/user/profile
+    const trimmedName = displayName.trim();
+    const trimmedEmail = email.trim();
+    updateUser({
+      ...(trimmedName ? { id: trimmedName } : {}),
+      email: trimmedEmail || undefined,
+    });
     setSaved(true);
     setTimeout(() => setSaved(false), 2000);
   };
