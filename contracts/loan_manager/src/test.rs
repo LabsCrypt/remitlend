@@ -161,6 +161,7 @@ fn test_upgrade_emits_contract_upgraded_with_wasm_hash() {
 
     let (manager, _nft_client, _pool, _token, _admin) = setup_test(&env);
     let wasm_hash = create_upgrade_hash(&env);
+    let old_version = manager.version();
     // update_current_contract_wasm panics in native tests without a registered wasm;
     // we only need to assert the emitted event.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -178,8 +179,8 @@ fn test_upgrade_emits_contract_upgraded_with_wasm_hash() {
             let name = soroban_sdk::Symbol::from_val(&env, &topics.get(0).unwrap());
             if name == soroban_sdk::Symbol::new(&env, "ContractUpgraded") {
                 let data: (u32, u32, BytesN<32>) = <(u32, u32, BytesN<32>)>::from_val(&env, &e.2);
-                assert_eq!(data.0, 1);
-                assert_eq!(data.1, 2);
+                assert_eq!(data.0, old_version);
+                assert_eq!(data.1, old_version + 1);
                 assert_eq!(data.2, wasm_hash);
                 found = true;
             }
