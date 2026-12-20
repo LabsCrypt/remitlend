@@ -811,9 +811,7 @@ impl LoanManager {
         {
             let pool_client = PoolClient::new(env, &lending_pool);
             pool_client
-                .try_adjust_outstanding(token, &delta)
-                .unwrap()
-                .expect("pool adjust_outstanding failed");
+            pool_client.adjust_outstanding(token, &delta);
         }
     }
 
@@ -828,10 +826,7 @@ impl LoanManager {
             .get::<DataKey, Address>(&DataKey::LendingPool)
             .expect("lending pool not set");
         let pool_client = PoolClient::new(env, &lending_pool);
-        pool_client
-            .try_record_loss(token, &amount)
-            .unwrap()
-            .expect("pool record_loss failed");
+        pool_client.record_loss(token, &amount);
     }
 
     fn restore_pool_loss(env: &Env, token: &Address, amount: i128) {
