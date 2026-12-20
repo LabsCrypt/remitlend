@@ -57,9 +57,9 @@ fn test_upgrade_emits_contract_upgraded_with_wasm_hash() {
         let e = events.get(i).unwrap();
         let topics = &e.1;
         if topics.len() == 1 {
-            let name: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+            let name = Symbol::from_val(&env, &topics.get(0).unwrap());
             if name == Symbol::new(&env, "ContractUpgraded") {
-                let data: (u32, u32, BytesN<32>) = <(u32, u32, BytesN<32>) as soroban_sdk::TryFromVal<Env, soroban_sdk::Val>>::try_from_val(&env, &e.2).unwrap();
+                let data: (u32, u32, BytesN<32>) = <(u32, u32, BytesN<32>)>::from_val(&env, &e.2);
                 assert_eq!(data.0, 2);
                 assert_eq!(data.1, 3);
                 assert_eq!(data.2, wasm_hash);
