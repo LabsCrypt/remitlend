@@ -158,13 +158,15 @@ function readFileIfExists(targetPath: string): string | null {
   }
 }
 
-function writeIfChanged(targetPath: string, content: string): boolean {
+function writeIfChanged(targetPath: string, content: string, checkOnly = false): boolean {
   const existing = readFileIfExists(targetPath);
   if (existing === content) {
     return false;
   }
-  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-  fs.writeFileSync(targetPath, content, 'utf8');
+  if (!checkOnly) {
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, content, 'utf8');
+  }
   return true;
 }
 
@@ -180,7 +182,7 @@ function main(): void {
 
   let anyChanged = false;
   for (const { file, content } of targets) {
-    const changed = writeIfChanged(path.join(ROOT, file), content);
+    const changed = writeIfChanged(path.join(ROOT, file), content, checkOnly);
     anyChanged = anyChanged || changed;
     console.log(`${changed ? (checkOnly ? 'STALE ' : 'wrote ') : 'ok    '}${file}`);
   }
