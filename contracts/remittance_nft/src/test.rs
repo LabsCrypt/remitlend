@@ -37,6 +37,40 @@ fn test_upgrade_requires_admin_auth() {
 }
 
 #[test]
+fn test_upgrade_emits_contract_upgraded_with_wasm_hash() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let contract_id = env.register(RemittanceNFT, ());
+    let client = RemittanceNFTClient::new(&env, &contract_id);
+    client.initialize(&admin);
+
+    let wasm_hash = create_test_hash(&env, 42);
+    let _ = env.as_contract(&contract_id, || {
+        RemittanceNFT::upgrade(env.clone(), wasm_hash.clone())
+    });
+
+    let events = env.events().all();
+    let mut found = false;
+    for i in 0..events.len() {
+        let e = events.get(i).unwrap();
+        let topics = &e.1;
+        if topics.len() == 1 {
+            let name: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+            if name == Symbol::new(&env, "ContractUpgraded") {
+                let data: (u32, u32, BytesN<32>) = <(u32, u32, BytesN<32>) as soroban_sdk::TryFromVal<Env, soroban_sdk::Val>>::try_from_val(&env, &e.2).unwrap();
+                assert_eq!(data.0, 2);
+                assert_eq!(data.1, 3);
+                assert_eq!(data.2, wasm_hash);
+                found = true;
+            }
+        }
+    }
+    assert!(found);
+}
+
+#[test]
 fn test_score_lifecycle() {
     let env = Env::default();
     env.mock_all_auths();

@@ -79,6 +79,41 @@ fn test_deposit_flow() {
 }
 
 #[test]
+fn test_upgrade_emits_contract_upgraded_with_wasm_hash() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let pool_id = env.register(LendingPool, ());
+    let pool_client = LendingPoolClient::new(&env, &pool_id);
+    pool_client.initialize(&admin);
+
+    let wasm_hash = create_upgrade_hash(&env);
+    // Call the contract directly to avoid WASM re-entry in the test host.
+    let _ = env.as_contract(&pool_id, || {
+        LendingPool::upgrade(env.clone(), wasm_hash.clone())
+    });
+
+    let events = env.events().all();
+    let mut found = false;
+    for i in 0..events.len() {
+        let e = events.get(i).unwrap();
+        let topics = &e.1;
+        if topics.len() == 1 {
+            let name: soroban_sdk::Symbol = soroban_sdk::Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+            if name == soroban_sdk::Symbol::new(&env, "ContractUpgraded") {
+                let data: (u32, u32, BytesN<32>) = <(u32, u32, BytesN<32>) as soroban_sdk::TryFromVal<Env, soroban_sdk::Val>>::try_from_val(&env, &e.2).unwrap();
+                assert_eq!(data.0, 3);
+                assert_eq!(data.1, 4);
+                assert_eq!(data.2, wasm_hash);
+                found = true;
+            }
+        }
+    }
+    assert!(found);
+}
+
+#[test]
 #[should_panic]
 fn test_negative_deposit_panic() {
     let env = Env::default();

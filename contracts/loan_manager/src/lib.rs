@@ -85,6 +85,8 @@ pub enum LoanError {
     /// Raised when a batch is submitted after its `valid_until_ledger` window
     /// has expired (#1375).
     BatchWindowExpired = 34,
+    /// Raised when a caller is not authorized to perform the action.
+    Unauthorized = 35,
 }
 
 #[contracttype]
@@ -1227,7 +1229,7 @@ impl LoanManager {
             .set(&DataKey::Version, &new_version);
         env.events().publish(
             (Symbol::new(&env, "ContractUpgraded"),),
-            (old_version, new_version),
+            (old_version, new_version, new_wasm_hash.clone()),
         );
         env.deployer().update_current_contract_wasm(new_wasm_hash);
     }
@@ -2442,6 +2444,9 @@ impl LoanManager {
             return Err(LoanError::InvalidAmount);
         }
 
+        if new_term == 0 {
+            return Err(LoanError::InvalidTerm);
+        }
         let min_term: u32 = env
             .storage()
             .instance()
@@ -2592,6 +2597,7 @@ impl LoanManager {
         loan.interest_rate_bps =
             Self::compute_interest_rate(&env, &loan.borrower, new_amount, current_score);
         loan.last_interest_ledger = current_ledger;
+        loan.term_ledgers = new_term;
         loan.due_date = current_ledger + new_term;
         loan.last_late_fee_ledger = loan.due_date;
 
@@ -3501,10 +3507,14 @@ impl LoanManager {
         nonce: u64,
         valid_until_ledger: u32,
     ) -> Result<Vec<(u32, ItemStatus)>, LoanError> {
-        admin.require_auth();
+        let stored_admin = Self::admin(&env);
+        stored_admin.require_auth();
+        if admin != stored_admin {
+            return Err(LoanError::Unauthorized);
+        }
         Self::require_not_paused(&env)?;
         Self::check_batch_window(&env, valid_until_ledger)?;
-        Self::consume_nonce(&env, &admin, OpKind::ProcessDefaults, nonce)?;
+        Self::consume_nonce(&env, &stored_admin, OpKind::ProcessDefaults, nonce)?;
 
         let mut outcomes: Vec<(u32, ItemStatus)> = Vec::new(&env);
         for loan_id in loan_ids.iter() {
@@ -3550,10 +3560,14 @@ impl LoanManager {
         nonce: u64,
         valid_until_ledger: u32,
     ) -> Result<Vec<(u32, ItemStatus)>, LoanError> {
-        admin.require_auth();
+        let stored_admin = Self::admin(&env);
+        stored_admin.require_auth();
+        if admin != stored_admin {
+            return Err(LoanError::Unauthorized);
+        }
         Self::require_not_paused(&env)?;
         Self::check_batch_window(&env, valid_until_ledger)?;
-        Self::consume_nonce(&env, &admin, OpKind::ApproveLoans, nonce)?;
+        Self::consume_nonce(&env, &stored_admin, OpKind::ApproveLoans, nonce)?;
 
         let mut outcomes: Vec<(u32, ItemStatus)> = Vec::new(&env);
         for loan_id in loan_ids.iter() {

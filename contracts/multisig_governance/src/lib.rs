@@ -396,7 +396,7 @@ impl GovernanceContract {
         env.storage().instance().set(&KEY_VERSION, &new_version);
         env.events().publish(
             (Symbol::new(&env, "ContractUpgraded"),),
-            (old_version, new_version),
+            (old_version, new_version, new_wasm_hash.clone()),
         );
 
         env.deployer().update_current_contract_wasm(new_wasm_hash);
