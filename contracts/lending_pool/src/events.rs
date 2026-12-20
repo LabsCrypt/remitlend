@@ -46,22 +46,8 @@ pub fn emergency_withdraw(
 /// **Topics**: `(YieldDistributed, token)`
 /// **Data**: `amount`
 ///
-/// Increments `TotalYieldDistributed` storage for the token and updates `total_managed_assets`,
-/// raising the share price for all existing holders.
+/// Callers are responsible for persisting `TotalYieldDistributed` before invoking this.
 pub fn yield_distributed(env: &Env, token: Address, amount: i128) {
-    if amount > 0 {
-        let total = env
-            .storage()
-            .instance()
-            .get::<_, i128>(&DataKey::TotalYieldDistributed(token.clone()))
-            .unwrap_or(0)
-            .checked_add(amount)
-            .expect("total yield distributed overflow");
-        env.storage()
-            .instance()
-            .set(&DataKey::TotalYieldDistributed(token.clone()), &total);
-    }
-
     let topics = (Symbol::new(env, "YieldDistributed"), token);
     env.events().publish(topics, amount);
 }
