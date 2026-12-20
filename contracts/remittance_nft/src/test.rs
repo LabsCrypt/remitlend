@@ -1,3 +1,5 @@
+extern crate std;
+
 use super::*;
 use soroban_sdk::{
     contract, contractimpl, testutils::Address as _, testutils::Events as _,
@@ -34,6 +36,45 @@ fn test_upgrade_requires_admin_auth() {
 
     env.mock_auths(&[]);
     client.upgrade(&create_test_hash(&env, 42));
+}
+
+#[test]
+fn test_upgrade_emits_contract_upgraded_with_wasm_hash() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let contract_id = env.register(RemittanceNFT, ());
+    let client = RemittanceNFTClient::new(&env, &contract_id);
+    client.initialize(&admin);
+
+    let wasm_hash = create_test_hash(&env, 42);
+    let old_version = client.version();
+    // update_current_contract_wasm panics in native tests without a registered wasm;
+    // we only need to assert the emitted event.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.as_contract(&contract_id, || {
+            RemittanceNFT::upgrade(env.clone(), wasm_hash.clone())
+        });
+    }));
+
+    let events = env.events().all();
+    let mut found = false;
+    for i in 0..events.len() {
+        let e = events.get(i).unwrap();
+        let topics = &e.1;
+        if topics.len() == 1 {
+            let name = Symbol::from_val(&env, &topics.get(0).unwrap());
+            if name == Symbol::new(&env, "ContractUpgraded") {
+                let data: (u32, u32, BytesN<32>) = <(u32, u32, BytesN<32>)>::from_val(&env, &e.2);
+                assert_eq!(data.0, old_version);
+                assert_eq!(data.1, old_version + 1);
+                assert_eq!(data.2, wasm_hash);
+                found = true;
+            }
+        }
+    }
+    assert!(found);
 }
 
 #[test]
