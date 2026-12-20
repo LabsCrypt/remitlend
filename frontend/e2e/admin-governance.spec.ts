@@ -6,7 +6,7 @@ test("admin can view pending governance proposal", async ({ page }) => {
       "remitlend-user",
       JSON.stringify({
         state: {
-          authToken: "mock-admin-token",
+          authToken: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJhZG1pbiIsImV4cCI6OTk5OTk5OTk5OX0.sig",
           isAuthenticated: true,
           user: {
             id: "admin",

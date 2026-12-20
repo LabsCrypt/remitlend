@@ -296,7 +296,7 @@ export default function Home() {
               className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-950"
             >
               <p className="text-sm font-medium text-zinc-500 dark:text-zinc-400">{label}</p>
-              <h3 className="text-2xl font-bold text-zinc-300 dark:text-zinc-700">$0.00</h3>
+              <h3 className="text-2xl font-bold text-zinc-500 dark:text-zinc-400">$0.00</h3>
             </div>
           ))}
         </section>
