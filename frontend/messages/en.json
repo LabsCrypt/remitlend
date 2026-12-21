@@ -365,7 +365,8 @@
     "description": "Your latest activity across loans, remittances, and pool operations.",
     "loading": "Loading recent activity…",
     "error": "Could not load recent transactions. Please try again.",
-    "empty": "No recent activity yet."
+    "empty": "No recent activity yet.",
+    "signIn": "Sign in to view your recent transactions."
   },
   "Governance": {
     "title": "Governance Console",
