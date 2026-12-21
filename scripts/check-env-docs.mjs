@@ -13,7 +13,10 @@
  * SENTRY_ORG / SENTRY_PROJECT / SENTRY_AUTH_TOKEN were falsely flagged as
  * unexpected against backend/.env.example (see issue #1501).
  *
- * Exits with code 1 if any key is missing from either side.
+ * Exits with code 1 if any key is missing from either side: a key in an
+ * .env.example that docs/ENVIRONMENT.md does not document, or a key the doc
+ * lists in a package's section that its .env.example no longer has (a stale
+ * or removed variable, issue #2446).
  *
  * Usage:
  *   node scripts/check-env-docs.mjs
@@ -87,14 +90,13 @@ export function parseDocKeys(content) {
  *
  * @param {string} docContent Contents of docs/ENVIRONMENT.md
  * @param {Array<{label: string, content: string}>} envFiles .env.example contents keyed by label
- * @returns {{ errors: Array<{kind: string, label?: string, keys?: string[], section?: string}>, warnings: Array<{label: string, keys: string[]}> }}
+ * @returns {{ errors: Array<{kind: "missing-section" | "missing" | "unexpected", label?: string, keys?: string[], section?: string}> }}
  */
 export function checkEnvDocs(docContent, envFiles) {
   const { all, backend, frontend } = parseDocKeys(docContent);
   const sectionKeys = { backend, frontend };
 
   const errors = [];
-  const warnings = [];
 
   const sectionHeadings = [...parseDocSections(docContent).keys()];
   if (!sectionHeadings.some((h) => BACKEND_SECTION.test(h))) {
@@ -119,11 +121,11 @@ export function checkEnvDocs(docContent, envFiles) {
         (isBackend ? !k.startsWith("NEXT_PUBLIC_") : k.startsWith("NEXT_PUBLIC_"))
     );
     if (unexpected.length > 0) {
-      warnings.push({ label, keys: unexpected });
+      errors.push({ kind: "unexpected", label, keys: unexpected });
     }
   }
 
-  return { errors, warnings };
+  return { errors };
 }
 
 function run() {
@@ -133,7 +135,7 @@ function run() {
   ];
 
   const docPath = join(root, "docs", "ENVIRONMENT.md");
-  const { errors, warnings } = checkEnvDocs(
+  const { errors } = checkEnvDocs(
     readFileSync(docPath, "utf-8"),
     envFiles.map(({ path, label }) => ({ label, content: readFileSync(path, "utf-8") }))
   );
@@ -143,16 +145,16 @@ function run() {
   for (const error of errors) {
     if (error.kind === "missing-section") {
       console.error(`\n❌ docs/ENVIRONMENT.md is missing '## ${error.section}' section`);
+    } else if (error.kind === "unexpected") {
+      console.error(
+        `\n❌ [${error.label}] Keys in docs/ENVIRONMENT.md but not in .env.example (stale or removed):`
+      );
+      for (const k of error.keys) console.error(`   - ${k}`);
     } else {
       console.error(`\n❌ [${error.label}] Keys missing from docs/ENVIRONMENT.md:`);
       for (const k of error.keys) console.error(`   - ${k}`);
     }
     exitCode = 1;
-  }
-
-  for (const { label, keys } of warnings) {
-    console.error(`\n⚠️  [${label}] Keys in docs/ENVIRONMENT.md but not in .env.example:`);
-    for (const k of keys) console.error(`   - ${k}`);
   }
 
   if (exitCode === 0) {

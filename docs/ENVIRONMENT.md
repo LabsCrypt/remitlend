@@ -163,7 +163,7 @@ in the same PR.
 
 ## `.env.example` vs `ENVIRONMENT.md` Drift
 
-A CI job (`env-docs-check`) runs on every PR to ensure the keys listed in `.env.example` files are present in this document. The check performs a sorted diff and fails if any key is missing from either side.
+A CI job (`env-docs-check`) runs on every PR to ensure the keys listed in `.env.example` files are present in this document. The check performs a sorted diff and fails if any key is missing from either side. That includes a key this document still lists in a package's `## Backend` or `## Frontend` section after it was removed from that package's `.env.example`: stale entries fail the check rather than only printing a warning.
 
 To update this document after adding a new environment variable:
 
