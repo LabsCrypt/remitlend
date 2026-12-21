@@ -15,12 +15,17 @@ import logger from '../utils/logger.js';
  * Returns `undefined` for absent, empty or non-numeric input so the caller can
  * skip the predicate. `0` is a real bound and is returned as such — the
  * distinction matters because `if (minAmount)` would silently discard it.
+ *
+ * Uses `Number(trimmed)` instead of `parseInt` so that:
+ *   - decimal values (e.g. "10.5") are preserved rather than truncated to 10
+ *   - trailing non-numeric characters (e.g. "10abc") produce NaN and are
+ *     rejected (parseInt would silently accept them)
  */
 function parseAmountBound(value: unknown): number | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   if (trimmed === '') return undefined;
-  const parsed = parseInt(trimmed, 10);
+  const parsed = Number(trimmed);
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
