@@ -14,6 +14,7 @@ pub trait RemittanceNftInterface {
     fn is_seized(env: Env, user: Address) -> bool;
     fn record_default(env: Env, user: Address, minter: Option<Address>);
     fn clear_default(env: Env, user: Address, minter: Option<Address>);
+    fn reverse_default(env: Env, user: Address, score_delta: i32, minter: Option<Address>);
     fn is_authorized_minter(env: Env, minter: Address) -> bool;
     fn is_paused(env: Env) -> bool;
 }
@@ -221,6 +222,7 @@ impl LoanManager {
     const PERSISTENT_TTL_BUMP: u32 = 518400;
     const DEFAULT_INTEREST_RATE_BPS: u32 = 1200;
     const DEFAULT_TERM_LEDGERS: u32 = 17280;
+    const DEFAULT_MIN_TERM_LEDGERS: u32 = 1;
     const CURRENT_VERSION: u32 = 4;
     const DEFAULT_LATE_FEE_RATE_BPS: u32 = 500;
     const MAX_LATE_FEE_CAP_BPS: u32 = 2500;
@@ -400,6 +402,22 @@ impl LoanManager {
         env.storage()
             .instance()
             .get(&DataKey::DefaultTermLedgers)
+            .unwrap_or(Self::DEFAULT_TERM_LEDGERS)
+    }
+
+    fn min_term_ledgers(env: &Env) -> u32 {
+        Self::bump_instance_ttl(env);
+        env.storage()
+            .instance()
+            .get(&DataKey::MinTermLedgers)
+            .unwrap_or(Self::DEFAULT_MIN_TERM_LEDGERS)
+    }
+
+    fn max_term_ledgers(env: &Env) -> u32 {
+        Self::bump_instance_ttl(env);
+        env.storage()
+            .instance()
+            .get(&DataKey::MaxTermLedgers)
             .unwrap_or(Self::DEFAULT_TERM_LEDGERS)
     }
 
@@ -1228,6 +1246,12 @@ impl LoanManager {
             &DataKey::DefaultWindowLedgers,
             &Self::DEFAULT_DEFAULT_WINDOW_LEDGERS,
         );
+        env.storage()
+            .instance()
+            .set(&DataKey::MinTermLedgers, &Self::DEFAULT_MIN_TERM_LEDGERS);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxTermLedgers, &Self::DEFAULT_TERM_LEDGERS);
         env.storage().instance().set(
             &DataKey::LiquidationThresholdBps,
             &Self::DEFAULT_LIQUIDATION_THRESHOLD_BPS,
@@ -1285,6 +1309,16 @@ impl LoanManager {
             env.storage()
                 .instance()
                 .set(&DataKey::LateFeeRateBps, &Self::DEFAULT_LATE_FEE_RATE_BPS);
+        }
+        if !env.storage().instance().has(&DataKey::MinTermLedgers) {
+            env.storage()
+                .instance()
+                .set(&DataKey::MinTermLedgers, &Self::DEFAULT_MIN_TERM_LEDGERS);
+        }
+        if !env.storage().instance().has(&DataKey::MaxTermLedgers) {
+            env.storage()
+                .instance()
+                .set(&DataKey::MaxTermLedgers, &Self::DEFAULT_TERM_LEDGERS);
         }
         if !env
             .storage()
@@ -1368,16 +1402,8 @@ impl LoanManager {
             return Err(LoanError::InvalidTerm);
         }
 
-        let min_term: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MinTermLedgers)
-            .unwrap_or(0);
-        let max_term: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MaxTermLedgers)
-            .unwrap_or(u32::MAX);
+        let min_term = Self::min_term_ledgers(&env);
+        let max_term = Self::max_term_ledgers(&env);
         if term < min_term || term > max_term {
             return Err(LoanError::InvalidTerm);
         }
@@ -1818,8 +1844,9 @@ impl LoanManager {
             .checked_add(principal_payment)
             .expect("principal paid overflow");
         // Total outstanding tracks remaining principal, so every principal
-        // payment reduces it immediately (#1771).
-        Self::adjust_total_outstanding(&env, &token, -principal_payment);
+        // payment (plus any dust forgiven on completion) reduces it once per
+        // repayment (#1771, #2368).
+        let mut outstanding_delta = -principal_payment;
 
         let was_late = env.ledger().sequence()
             > loan
@@ -1852,10 +1879,16 @@ impl LoanManager {
             // A reentrant repay() on the same loan_id will now hit LoanNotActive and
             // revert, preventing double withdrawal of collateral.
             // Only principal forgiven as rounding dust is still counted here.
-            Self::adjust_total_outstanding(&env, &token, -unpaid_principal);
+            outstanding_delta = outstanding_delta
+                .checked_sub(unpaid_principal)
+                .expect("outstanding delta underflow");
             loan.status = LoanStatus::Repaid;
             Self::decrement_borrower_loan_count(&env, &loan.borrower);
         }
+
+        // Single outstanding adjustment per repayment, combining the paid
+        // principal and any dust forgiven on completion (#2368).
+        Self::adjust_total_outstanding(&env, &token, outstanding_delta);
 
         // ── EFFECTS committed to storage before any cross-contract call ─────────
         env.storage().persistent().set(&loan_key, &loan);
@@ -1873,23 +1906,26 @@ impl LoanManager {
             events::loan_repaid(&env, borrower.clone(), loan_id, amount);
         }
 
-        if amount >= 100 {
+        let points_threshold = 100 * Self::STROOPS_PER_TOKEN;
+        let should_apply_late_penalty = completed && was_late && amount >= 100;
+        let should_award_points = !was_late && amount >= points_threshold;
+        if should_apply_late_penalty || should_award_points {
             let nft_contract = Self::nft_contract(&env);
             let nft_client = NftClient::new(&env, &nft_contract);
             let borrower_score = nft_client.get_score(&borrower);
             if borrower_score > 0 {
                 // get_score returns 0 for burned/non-existent NFTs
-                if completed && was_late {
+                if should_apply_late_penalty {
                     nft_client.decrease_score(
                         &borrower,
                         &Self::LATE_REPAYMENT_SCORE_PENALTY.unsigned_abs(),
                         &Some(env.current_contract_address()),
                     );
-                } else if !was_late {
+                } else {
                     // Use apply_score_delta rather than update_score so score adjustments
                     // work for any token denomination without hitting RemittanceNFT's
                     // anti-dust repayment floor (which assumes XLM stroops).
-                    let points_i128 = amount / (100 * Self::STROOPS_PER_TOKEN);
+                    let points_i128 = amount / points_threshold;
                     let points_i32 = if points_i128 > i32::MAX as i128 {
                         i32::MAX
                     } else if points_i128 <= 0 {
@@ -2482,16 +2518,8 @@ impl LoanManager {
         if new_term == 0 {
             return Err(LoanError::InvalidTerm);
         }
-        let min_term: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MinTermLedgers)
-            .unwrap_or(0);
-        let max_term: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MaxTermLedgers)
-            .unwrap_or(u32::MAX);
+        let min_term = Self::min_term_ledgers(&env);
+        let max_term = Self::max_term_ledgers(&env);
         if new_term < min_term || new_term > max_term {
             return Err(LoanError::InvalidTerm);
         }
@@ -2626,15 +2654,28 @@ impl LoanManager {
             .expect("outstanding delta overflow");
         Self::adjust_total_outstanding(&env, &token, outstanding_delta);
 
-        // Reset loan terms with new amount and rate.
+        // Reset loan terms with new amount and rate. Settlement above already
+        // converted every whole stroop of accrued interest into
+        // `accrued_interest`; any leftover sub-stroop residual belonged to the
+        // old terms and must not leak into the refinanced loan (#2363).
         loan.amount = new_amount;
         loan.principal_paid = 0;
+        loan.interest_residual = 0;
         loan.interest_rate_bps =
             Self::compute_interest_rate(&env, &loan.borrower, new_amount, current_score);
         loan.last_interest_ledger = current_ledger;
         loan.term_ledgers = new_term;
         loan.due_date = current_ledger + new_term;
         loan.last_late_fee_ledger = loan.due_date;
+
+        // Re-anchor the pool-wide reference index at the refinanced pricing
+        // ledger so rate drift is measured from the new terms (#2363).
+        accrual::write_loan_index_origin(
+            &env,
+            loan_id,
+            Self::effective_borrow_index(&env, current_ledger),
+        );
+        Self::bump_persistent_ttl(&env, &DataKey::LoanIndexOrigin(loan_id));
 
         env.storage().persistent().set(&loan_key, &loan);
         Self::bump_persistent_ttl(&env, &loan_key);
@@ -3020,11 +3061,7 @@ impl LoanManager {
         if min_term == 0 {
             return Err(LoanError::InvalidTerm);
         }
-        let max_term: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MaxTermLedgers)
-            .unwrap_or(u32::MAX);
+        let max_term = Self::max_term_ledgers(&env);
         if min_term > max_term {
             return Err(LoanError::InvalidTerm);
         }
@@ -3039,22 +3076,14 @@ impl LoanManager {
     }
 
     pub fn get_min_term_ledgers(env: Env) -> u32 {
-        Self::bump_instance_ttl(&env);
-        env.storage()
-            .instance()
-            .get(&DataKey::MinTermLedgers)
-            .unwrap_or(Self::DEFAULT_TERM_LEDGERS)
+        Self::min_term_ledgers(&env)
     }
 
     pub fn set_max_term_ledgers(env: Env, max_term: u32) -> Result<(), LoanError> {
         if max_term == 0 {
             return Err(LoanError::InvalidTerm);
         }
-        let min_term: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::MinTermLedgers)
-            .unwrap_or(0);
+        let min_term = Self::min_term_ledgers(&env);
         if max_term < min_term {
             return Err(LoanError::InvalidTerm);
         }
@@ -3069,11 +3098,7 @@ impl LoanManager {
     }
 
     pub fn get_max_term_ledgers(env: Env) -> u32 {
-        Self::bump_instance_ttl(&env);
-        env.storage()
-            .instance()
-            .get(&DataKey::MaxTermLedgers)
-            .unwrap_or(Self::DEFAULT_TERM_LEDGERS)
+        Self::max_term_ledgers(&env)
     }
 
     pub fn propose_admin(env: Env, new_admin: Address) {
@@ -3334,12 +3359,11 @@ impl LoanManager {
         }
 
         let nft_client = NftClient::new(&env, &Self::nft_contract(&env));
-        nft_client.apply_score_delta(
+        nft_client.reverse_default(
             &borrower,
             &(Self::DEFAULT_SCORE_PENALTY_POINTS as i32),
             &Some(env.current_contract_address()),
         );
-        nft_client.clear_default(&borrower, &Some(env.current_contract_address()));
 
         events::loan_default_reversed(&env, loan_id, borrower);
         Ok(())

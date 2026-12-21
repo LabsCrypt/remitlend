@@ -201,6 +201,10 @@ impl RemittanceNFT {
         minter: Option<Address>,
     ) -> Result<(), NftError> {
         Self::assert_not_paused(env)?;
+        Self::require_minter_authorization(env, minter)
+    }
+
+    fn require_minter_authorization(env: &Env, minter: Option<Address>) -> Result<(), NftError> {
         if let Some(minter_addr) = minter {
             minter_addr.require_auth();
             let key = DataKey::AuthorizedMinter(minter_addr);
@@ -984,12 +988,13 @@ impl RemittanceNFT {
         delta: i32,
         minter: Option<Address>,
     ) -> Result<(), NftError> {
-        Self::assert_not_paused(&env)?;
         Self::require_admin_or_authorized_minter(&env, minter)?;
+        Self::apply_score_delta_internal(&env, &user, delta)
+    }
 
+    fn apply_score_delta_internal(env: &Env, user: &Address, delta: i32) -> Result<(), NftError> {
         let metadata_key = DataKey::Metadata(user.clone());
-        let mut metadata =
-            Self::get_or_migrate_metadata(&env, &user).ok_or(NftError::NftNotFound)?;
+        let mut metadata = Self::get_or_migrate_metadata(env, user).ok_or(NftError::NftNotFound)?;
 
         let old_score = metadata.score as i64;
         let next_score = old_score + delta as i64;
@@ -1004,16 +1009,16 @@ impl RemittanceNFT {
         metadata.score = next_score_u32;
 
         env.storage().persistent().set(&metadata_key, &metadata);
-        Self::bump_persistent_ttl(&env, &metadata_key);
+        Self::bump_persistent_ttl(env, &metadata_key);
         Self::append_score_history(
-            &env,
-            &user,
+            env,
+            user,
             previous_score,
             metadata.score,
             symbol_short!("ADJ"),
         );
         env.events()
-            .publish((symbol_short!("ScoreUpd"), user), metadata.score);
+            .publish((symbol_short!("ScoreUpd"), user.clone()), metadata.score);
         Ok(())
     }
 
@@ -1141,8 +1146,11 @@ impl RemittanceNFT {
     /// too late. Nothing here can be used to mint or restore a burned NFT.
     pub fn clear_default(env: Env, user: Address, minter: Option<Address>) -> Result<(), NftError> {
         Self::require_admin_or_authorized_minter(&env, minter)?;
+        Self::clear_default_internal(&env, &user)
+    }
 
-        if !Self::has_active_nft(&env, &user) {
+    fn clear_default_internal(env: &Env, user: &Address) -> Result<(), NftError> {
+        if !Self::has_active_nft(env, user) {
             return Ok(());
         }
 
@@ -1160,7 +1168,7 @@ impl RemittanceNFT {
             env.storage().persistent().remove(&default_key);
         } else {
             env.storage().persistent().set(&default_key, &remaining);
-            Self::bump_persistent_ttl(&env, &default_key);
+            Self::bump_persistent_ttl(env, &default_key);
         }
 
         let seized_key = DataKey::Seized(user.clone());
@@ -1171,9 +1179,29 @@ impl RemittanceNFT {
         }
 
         env.events()
-            .publish((symbol_short!("DefClr"), user), remaining);
+            .publish((symbol_short!("DefClr"), user.clone()), remaining);
 
         Ok(())
+    }
+
+    /// Atomically apply the RemittanceNFT side of a default reversal (#2365).
+    ///
+    /// Admin or authorized-minter only. Unlike [`Self::apply_score_delta`] and
+    /// [`Self::clear_default`], this remediation path is deliberately
+    /// pause-exempt: an emergency pause freezes new activity but must not
+    /// freeze correction of a wrongful default (mirrors
+    /// `LoanManager::reverse_default`). It restores `score_delta` to the
+    /// borrower's score and decrements the default count / clears the seized
+    /// flag in one call.
+    pub fn reverse_default(
+        env: Env,
+        user: Address,
+        score_delta: i32,
+        minter: Option<Address>,
+    ) -> Result<(), NftError> {
+        Self::require_minter_authorization(&env, minter)?;
+        Self::apply_score_delta_internal(&env, &user, score_delta)?;
+        Self::clear_default_internal(&env, &user)
     }
 
     pub fn burn(env: Env, user: Address, minter: Option<Address>) -> Result<(), NftError> {
