@@ -6,6 +6,7 @@ const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
 class CacheService {
   private client: RedisClientType | undefined;
   private isConnected: boolean = false;
+  private connectPromise: Promise<void> | undefined;
 
   constructor() {
     this.client = createClient({
@@ -36,17 +37,26 @@ class CacheService {
   }
 
   private async ensureConnected() {
-    if (!this.isConnected) {
-      try {
-        await this.client!.connect();
-        this.isConnected = true;
-      } catch (err) {
-        // Silently fail in tests if connection fails, but log in production
-        if (process.env.NODE_ENV !== 'test') {
-          logger.withContext().error('Failed to connect to Redis', err);
-        }
-        throw err;
+    if (this.isConnected) return;
+
+    if (!this.connectPromise) {
+      this.connectPromise = this.client!.connect()
+        .then(() => {
+          this.isConnected = true;
+        })
+        .finally(() => {
+          this.connectPromise = undefined;
+        });
+    }
+
+    try {
+      await this.connectPromise;
+    } catch (err) {
+      // Silently fail in tests if connection fails, but log in production
+      if (process.env.NODE_ENV !== 'test') {
+        logger.withContext().error('Failed to connect to Redis', err);
       }
+      throw err;
     }
   }
 
@@ -171,14 +181,20 @@ return 0
 
   /**
    * Invalidate multiple keys by a pattern (e.g. prefix)
-   * Note: KEYS is generally not recommended in production, but suitable for exact or bounded patterns.
+   * Uses SCAN to avoid blocking Redis on the KEYS command.
    */
   async invalidatePattern(pattern: string): Promise<void> {
     try {
       await this.ensureConnected();
-      const keys = await this.client!.keys(pattern);
-      if (keys.length > 0) {
-        await this.client!.del(keys);
+      const batch: string[] = [];
+      for await (const key of this.client!.scanIterator({ MATCH: pattern, COUNT: 100 })) {
+        batch.push(key);
+        if (batch.length >= 100) {
+          await this.client!.del(batch.splice(0, batch.length));
+        }
+      }
+      if (batch.length > 0) {
+        await this.client!.del(batch);
       }
     } catch (error) {
       if (process.env.NODE_ENV !== 'test') {
