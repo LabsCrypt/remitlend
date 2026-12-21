@@ -1122,6 +1122,60 @@ fn test_request_loan_rejects_term_outside_configured_bounds() {
 }
 
 #[test]
+fn test_default_term_ledger_bounds_are_consistent() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (manager, nft_client, pool_client, token_id, _admin) = setup_test(&env);
+    let borrower = Address::generate(&env);
+
+    assert_eq!(manager.get_min_term_ledgers(), 1);
+    assert_eq!(manager.get_max_term_ledgers(), 17_280);
+
+    let history_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    nft_client.mint(
+        &borrower,
+        &600,
+        &history_hash,
+        &String::from_str(&env, "ipfs://QmTest"),
+        &create_test_commitment(&env, 1),
+        &None,
+    );
+    let stellar_token = StellarAssetClient::new(&env, &token_id);
+    stellar_token.mint(&pool_client, &50_000);
+
+    // request_loan enforces the same default bounds the getters report.
+    assert_eq!(
+        manager.try_request_loan(&borrower, &1_000, &0),
+        Err(Ok(LoanError::InvalidTerm))
+    );
+    let at_min = manager.try_request_loan(&borrower, &1_000, &1);
+    assert!(at_min.is_ok());
+    let at_max = manager.try_request_loan(&borrower, &1_000, &17_280);
+    assert!(at_max.is_ok());
+    assert_eq!(
+        manager.try_request_loan(&borrower, &1_000, &17_281),
+        Err(Ok(LoanError::InvalidTerm))
+    );
+
+    // Setters validate against the same fallback bounds and update getters.
+    manager.set_min_term_ledgers(&1_000);
+    manager.set_max_term_ledgers(&10_000);
+    assert_eq!(manager.get_min_term_ledgers(), 1_000);
+    assert_eq!(manager.get_max_term_ledgers(), 10_000);
+    assert_eq!(
+        manager.try_request_loan(&borrower, &1_000, &999),
+        Err(Ok(LoanError::InvalidTerm))
+    );
+    assert_eq!(
+        manager.try_request_loan(&borrower, &1_000, &10_001),
+        Err(Ok(LoanError::InvalidTerm))
+    );
+    let on_bounds = manager.try_request_loan(&borrower, &1_000, &10_000);
+    assert!(on_bounds.is_ok());
+}
+
+#[test]
 fn test_configurable_interest_rate_and_default_term() {
     let env = Env::default();
     env.mock_all_auths_allowing_non_root_auth();
@@ -1141,6 +1195,7 @@ fn test_configurable_interest_rate_and_default_term() {
 
     manager.set_interest_rate(&1_800);
     manager.set_default_term(&20_000);
+    manager.set_max_term_ledgers(&20_000);
 
     let stellar_token = StellarAssetClient::new(&env, &token_id);
     stellar_token.mint(&pool_client, &10_000);
@@ -2049,6 +2104,7 @@ fn test_interest_accrual_uses_loan_term_not_default_term() {
     // Same principal and interest rate; different amortization terms.
     const DEFAULT_TERM: u32 = 17_280; // 1 day in ledgers
     const DOUBLE_TERM: u32 = 34_560; // 2 days in ledgers
+    manager.set_max_term_ledgers(&DOUBLE_TERM);
 
     let loan_default = manager.request_loan(&borrower, &1_000, &DEFAULT_TERM);
     manager.approve_loan(&loan_default);
@@ -2094,6 +2150,7 @@ fn test_interest_accrual_matches_rate_with_set_default_term() {
 
     // Set a non-default term of 20000 ledgers.
     manager.set_default_term(&20_000);
+    manager.set_max_term_ledgers(&20_000);
 
     env.ledger().set_sequence_number(1);
 
@@ -4056,6 +4113,7 @@ fn test_late_fee_accrual_uses_loan_term_not_default_term() {
     // Same principal and late-fee rate; different amortization terms.
     const DEFAULT_TERM: u32 = 17_280;
     const DOUBLE_TERM: u32 = 34_560;
+    manager.set_max_term_ledgers(&DOUBLE_TERM);
 
     let loan_default = manager.request_loan(&borrower, &1_000, &DEFAULT_TERM);
     manager.approve_loan(&loan_default);
@@ -5689,6 +5747,7 @@ fn test_check_defaults_partially_repaid_loan_removes_only_remaining_principal() 
     stellar_token.mint(&pool_client, &10_000);
     stellar_token.mint(&borrower, &10_000);
 
+    manager.set_max_term_ledgers(&34_560);
     let loan_id = manager.request_loan(&borrower, &1_000, &17_280);
     manager.approve_loan(&loan_id);
     let other_loan_id = manager.request_loan(&other_borrower, &2_000, &34_560);
@@ -6542,11 +6601,16 @@ fn test_reverse_default_is_allowed_while_paused() {
     manager.check_default(&loan_id);
 
     manager.pause();
+    nft_client.pause();
     assert!(manager.is_paused());
+    assert!(nft_client.is_paused());
 
+    // A protocol-wide pause must not freeze remediation of a wrongful default
+    // even though the normal NFT mutation entrypoints are paused (#2365).
     manager.reverse_default(&loan_id);
 
     assert_eq!(manager.get_loan(&loan_id).status, LoanStatus::Approved);
+    assert_eq!(nft_client.get_score(&borrower), 600);
     assert_eq!(nft_client.get_default_count(&borrower), 0);
 }
 
@@ -7150,6 +7214,53 @@ fn test_refinance_loan_updates_term_ledgers_and_accrual_uses_new_term() {
     // Default rate 1200 bps, amount 1000, elapsed 4320, term 8640:
     // 1000 * 1200 * 4320 / (10_000 * 8640) = 60
     assert_eq!(loan_after.accrued_interest, 60);
+}
+
+#[test]
+fn test_refinance_loan_resets_interest_residual_and_reanchors_index_origin() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (manager, nft_client, pool_client, token_id, _admin) = setup_test(&env);
+    let borrower = Address::generate(&env);
+
+    let history_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    nft_client.mint(
+        &borrower,
+        &700,
+        &history_hash,
+        &String::from_str(&env, "ipfs://QmTest"),
+        &create_test_commitment(&env, 1),
+        &None,
+    );
+
+    let stellar_token = StellarAssetClient::new(&env, &token_id);
+    stellar_token.mint(&pool_client, &50_000);
+    stellar_token.mint(&borrower, &10_000);
+
+    env.ledger().set_sequence_number(1);
+    let loan_id = manager.request_loan(&borrower, &1_000, &17_280);
+    manager.approve_loan(&loan_id);
+
+    stellar_token.mint(&manager.address, &1_000);
+    env.as_contract(&manager.address, || {
+        let key = DataKey::Loan(loan_id);
+        let mut loan: Loan = env.storage().persistent().get(&key).unwrap();
+        loan.collateral_amount = 1_000;
+        loan.interest_residual = 777_777;
+        env.storage().persistent().set(&key, &loan);
+    });
+
+    let original_origin = manager.loan_index_origin(&loan_id);
+
+    env.ledger().set_sequence_number(1_001);
+    manager.refinance_loan(&loan_id, &1_000, &17_280);
+
+    let loan = manager.get_loan(&loan_id);
+    assert_eq!(loan.interest_residual, 0);
+    let new_origin = manager.loan_index_origin(&loan_id);
+    assert!(new_origin > original_origin);
+    assert_eq!(new_origin, manager.borrow_index());
 }
 
 #[test]
