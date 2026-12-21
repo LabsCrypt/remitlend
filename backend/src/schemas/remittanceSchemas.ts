@@ -52,13 +52,15 @@ const isoDateString = z.string().refine((val) => !Number.isNaN(Date.parse(val)),
  * The controller re-parses, which is what the sibling `from`/`to`/`q` filters
  * already do for the same reason.
  *
- * `Number.isFinite(parseInt(...))` rather than truthiness, because `parseInt('')`
- * is `NaN` while `parseInt('0')` is a legitimate `0` that must survive.
+ * A strict decimal regex is applied before `Number.isFinite(Number(val))` so
+ * that trailing non-numeric characters (e.g. "10abc") are rejected and decimal
+ * fractions (e.g. "10.5") are preserved rather than silently truncated.
  */
+const DECIMAL_REGEX = /^-?\d+(\.\d+)?$/;
 const amountBoundString = z
   .string()
-  .refine((val) => Number.isFinite(parseInt(val, 10)), {
-    message: 'Must be a number',
+  .refine((val) => DECIMAL_REGEX.test(val.trim()) && Number.isFinite(Number(val.trim())), {
+    message: 'Must be a valid number',
   })
   .describe('Amount bound in the source currency');
 

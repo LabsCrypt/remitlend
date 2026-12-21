@@ -169,6 +169,30 @@ describe('GET /api/remittances filters (#1881)', () => {
     expect(mockQuery).not.toHaveBeenCalled();
   });
 
+  it('accepts a decimal bound and passes it to the query as-is', async () => {
+    // Guards the parseInt truncation bug: minAmount=10.5 must not silently
+    // become 10 and return rows the user did not ask for.
+    primeQueries();
+    const res = await request(app)
+      .get('/api/remittances?minAmount=10.5&maxAmount=99.99')
+      .set('Authorization', `Bearer ${createAuthToken(SENDER)}`);
+
+    expect(res.status).toBe(200);
+    const { params } = mainQuery();
+    expect(params).toContain('10.5');
+    expect(params).toContain('99.99');
+  });
+
+  it('rejects a bound with trailing non-numeric characters with a 400', async () => {
+    // Guards the parseInt leniency bug: "10abc" must not silently parse as 10.
+    const res = await request(app)
+      .get('/api/remittances?minAmount=10abc')
+      .set('Authorization', `Bearer ${createAuthToken(SENDER)}`);
+
+    expect(res.status).toBe(400);
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
   it('still applies the sender constraint alongside the amount filters', async () => {
     primeQueries();
     await request(app)
