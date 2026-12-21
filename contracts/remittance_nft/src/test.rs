@@ -381,30 +381,39 @@ fn test_backward_compatibility_migration() {
         env.storage().persistent().set(&score_key, &750u32);
     });
 
-    // get_score should migrate and return the score
+    // get_score is a pure view: it synthesizes the score from the legacy
+    // entry but must not migrate (write) storage as a side effect.
     assert_eq!(client.get_score(&user), 750);
 
-    // get_metadata should return migrated metadata with default hash
+    // get_metadata likewise returns migrated-looking metadata without
+    // writing anything.
     let metadata = client.get_metadata(&user).unwrap();
     assert_eq!(metadata.score, 750);
     // Verify default hash (all zeros)
     let expected_default_hash = BytesN::from_array(&env, &[0u8; 32]);
     assert_eq!(metadata.history_hash, expected_default_hash);
 
-    // Verify old Score key is removed after migration
+    // Verify the read-only calls above left storage untouched: the legacy
+    // Score key is still present and no Metadata key was written.
+    env.as_contract(&contract_id, || {
+        assert!(env.storage().persistent().has(&score_key));
+
+        let metadata_key = DataKey::Metadata(user.clone());
+        assert!(!env.storage().persistent().has(&metadata_key));
+    });
+
+    // A write entrypoint (update_score) performs the real migration.
+    client.update_score(&user, &5_000_000_000, &None);
+    assert_eq!(client.get_score(&user), 755); // 750 + 5 points (500/100)
+
+    // Verify migration happened and metadata is updated.
     env.as_contract(&contract_id, || {
         assert!(!env.storage().persistent().has(&score_key));
 
-        // Verify Metadata key exists after migration
         let metadata_key = DataKey::Metadata(user.clone());
         assert!(env.storage().persistent().has(&metadata_key));
     });
 
-    // Update score should work on migrated data
-    client.update_score(&user, &5_000_000_000, &None);
-    assert_eq!(client.get_score(&user), 755); // 750 + 5 points (500/100)
-
-    // Verify metadata still exists and is updated
     let updated_metadata = client.get_metadata(&user).unwrap();
     assert_eq!(updated_metadata.score, 755);
 }
@@ -3442,8 +3451,7 @@ fn test_mint_enforces_metadata_uri_minimum_length() {
 
     client.initialize(&admin);
 
-    // A bare "ipfs://" is 7 bytes: the only URI the kept length floor rejects
-    // that the prefix check on its own would accept, so pin the behaviour.
+    // A bare "ipfs://" is 7 bytes: the length floor rejects it outright.
     let bare_ipfs_user = Address::generate(&env);
     let result = client.try_mint(
         &bare_ipfs_user,
@@ -3455,8 +3463,9 @@ fn test_mint_enforces_metadata_uri_minimum_length() {
     );
     assert_eq!(result, Err(Ok(NftError::InvalidMetadataUri)));
 
-    // "https://" is the longest accepted prefix (8 bytes) and therefore the
-    // shortest URI that clears both checks.
+    // A bare "https://" is exactly 8 bytes — long enough to clear the length
+    // floor and match the accepted prefix, but it names no content. #2371:
+    // this used to mint successfully; it must be rejected like bare ipfs://.
     let bare_https_user = Address::generate(&env);
     let result = client.try_mint(
         &bare_https_user,
@@ -3464,6 +3473,30 @@ fn test_mint_enforces_metadata_uri_minimum_length() {
         &create_test_hash(&env, 6),
         &String::from_str(&env, "https://"),
         &create_test_commitment(&env, 6),
+        &None,
+    );
+    assert_eq!(result, Err(Ok(NftError::InvalidMetadataUri)));
+
+    // The shortest URIs that actually carry content after each prefix are
+    // accepted.
+    let ipfs_with_content_user = Address::generate(&env);
+    let result = client.try_mint(
+        &ipfs_with_content_user,
+        &500,
+        &create_test_hash(&env, 7),
+        &String::from_str(&env, "ipfs://a"),
+        &create_test_commitment(&env, 7),
+        &None,
+    );
+    assert!(result.is_ok());
+
+    let https_with_content_user = Address::generate(&env);
+    let result = client.try_mint(
+        &https_with_content_user,
+        &500,
+        &create_test_hash(&env, 8),
+        &String::from_str(&env, "https://a"),
+        &create_test_commitment(&env, 8),
         &None,
     );
     assert!(result.is_ok());

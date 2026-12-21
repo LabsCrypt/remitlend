@@ -1,7 +1,7 @@
 use super::*;
 use soroban_sdk::testutils::storage::Instance as _;
-use soroban_sdk::testutils::{Address as _, Ledger, LedgerInfo};
-use soroban_sdk::{Address, BytesN, Env, Vec};
+use soroban_sdk::testutils::{Address as _, Events as _, Ledger, LedgerInfo};
+use soroban_sdk::{Address, BytesN, Env, FromVal, Symbol, Vec};
 #[allow(deprecated)]
 #[contract]
 pub struct MockTarget;
@@ -1385,4 +1385,121 @@ fn quorum_error_codes_are_stable() {
     assert_eq!(GovernanceError::TooManySigners as u32, 4008);
     assert_eq!(GovernanceError::SignerNotAllowed as u32, 4009);
     assert_eq!(GovernanceError::ThresholdNotMet as u32, 4011);
+}
+
+// ─── Upgrade lifecycle parity (#2374) ──────────────────────────────────────
+//
+// propose_upgrade/approve_upgrade used to emit no events and had no
+// get_pending_upgrade view or cancel_upgrade/expire_upgrade entrypoints,
+// unlike the admin-transfer lifecycle. These tests cover the added parity.
+
+/// True if the most recently published event's first topic is the given
+/// short symbol. `env.events().all()` only reflects events from the most
+/// recent top-level contract invocation, not a cumulative log across
+/// separate client calls, so callers check this right after each call
+/// rather than diffing a running count.
+fn last_event_topic_is(env: &Env, symbol: &str) -> bool {
+    let events = env.events().all();
+    match events.last() {
+        Some((_, topics, _)) => match topics.get(0) {
+            Some(topic) => Symbol::from_val(env, &topic) == Symbol::new(env, symbol),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+#[test]
+fn propose_and_approve_upgrade_emit_events() {
+    let (env, client, _admin, _) = setup();
+    set_ts(&env, 1_000);
+    let hash = create_upgrade_hash(&env);
+    let signers = generate_signers(&env, 1);
+    let s = signers.get_unchecked(0);
+
+    client.propose_upgrade(&hash, &signers, &1, &MIN_TIMELOCK_SECONDS);
+    assert!(last_event_topic_is(&env, "GovUpgP"));
+
+    client.approve_upgrade(&s);
+    assert!(last_event_topic_is(&env, "GovUpgA"));
+
+    let pending = client.get_pending_upgrade();
+    assert_eq!(pending.wasm_hash, hash);
+    assert_eq!(pending.threshold, 1);
+    assert_eq!(pending.approvals.len(), 1);
+}
+
+#[test]
+fn get_pending_upgrade_fails_with_no_pending() {
+    let (_env, client, _, _) = setup();
+    let result = client.try_get_pending_upgrade();
+    assert_eq!(result, Err(Ok(GovernanceError::NoPendingUpgrade)));
+}
+
+#[test]
+fn cancel_upgrade_clears_pending_and_emits_event() {
+    let (env, client, _admin, _) = setup();
+    set_ts(&env, 1_000);
+    let hash = create_upgrade_hash(&env);
+    let signers = generate_signers(&env, 1);
+    client.propose_upgrade(&hash, &signers, &1, &MIN_TIMELOCK_SECONDS);
+
+    client.cancel_upgrade();
+    assert!(last_event_topic_is(&env, "GovUpgC"));
+
+    assert_eq!(
+        client.try_get_pending_upgrade(),
+        Err(Ok(GovernanceError::NoPendingUpgrade))
+    );
+    // A fresh proposal can be made immediately after cancellation.
+    client.propose_upgrade(&hash, &signers, &1, &MIN_TIMELOCK_SECONDS);
+}
+
+#[test]
+fn cancel_upgrade_fails_with_no_pending() {
+    let (_env, client, _, _) = setup();
+    let result = client.try_cancel_upgrade();
+    assert_eq!(result, Err(Ok(GovernanceError::NoPendingUpgrade)));
+}
+
+#[test]
+fn expire_upgrade_works_after_ttl_and_emits_event() {
+    let (env, client, _admin, _) = setup();
+    let hash = create_upgrade_hash(&env);
+    let signers = generate_signers(&env, 1);
+
+    set_ts(&env, 1_000);
+    client.propose_upgrade(&hash, &signers, &1, &MIN_TIMELOCK_SECONDS);
+
+    set_ts(&env, 1_000 + PROPOSAL_TTL_SECONDS + 1);
+    let caller = Address::generate(&env);
+
+    client.expire_upgrade(&caller);
+    assert!(last_event_topic_is(&env, "GovUpgE"));
+
+    assert_eq!(
+        client.try_get_pending_upgrade(),
+        Err(Ok(GovernanceError::NoPendingUpgrade))
+    );
+}
+
+#[test]
+fn expire_upgrade_fails_before_ttl() {
+    let (env, client, _, _) = setup();
+    let hash = create_upgrade_hash(&env);
+    let signers = generate_signers(&env, 1);
+
+    set_ts(&env, 1_000);
+    client.propose_upgrade(&hash, &signers, &1, &MIN_TIMELOCK_SECONDS);
+
+    set_ts(&env, 1_000 + PROPOSAL_TTL_SECONDS - 1);
+    let result = client.try_expire_upgrade(&Address::generate(&env));
+    assert_eq!(result, Err(Ok(GovernanceError::UpgradeNotExpired)));
+}
+
+#[test]
+fn expire_upgrade_fails_with_no_pending() {
+    let (env, client, _, _) = setup();
+    let result = client.try_expire_upgrade(&Address::generate(&env));
+    assert_eq!(result, Err(Ok(GovernanceError::NoPendingUpgrade)));
 }
