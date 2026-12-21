@@ -40,21 +40,27 @@ export function LoanRepaymentForm({
   const [amount, setAmount] = useState("");
   const [error, setError] = useState<string | null>(null);
   const txPreview = useTransactionPreview();
-  const gamificationStore = useGamificationStore();
   const address = useWalletStore(selectWalletAddress);
   const locale = useLocale();
 
   const repayment = useRepaymentOperation({
     onSuccess: () => {
-      gamificationStore.addXP(50, "Loan repayment");
-      gamificationStore.unlockAchievement("first_repayment");
+      // Read actions imperatively instead of subscribing to the whole store,
+      // which re-rendered this form on every XP/sound/animation change.
+      const { addXP, unlockAchievement } = useGamificationStore.getState();
+      addXP(50, "Loan repayment");
+      unlockAchievement("first_repayment");
       const isOnTime =
         isPastDue === false ||
         (dueDate ? new Date().getTime() <= new Date(dueDate).getTime() : isPastDue !== true);
       if (isOnTime) {
         setTimeout(() => {
-          gamificationStore.addXP(100, "On-time repayment streak");
-          gamificationStore.unlockAchievement("streak_master");
+          const gamification = useGamificationStore.getState();
+          gamification.addXP(100, "On-time repayment streak");
+          // streak_master requires a 10-payment streak: advance its progress by
+          // one; updateAchievementProgress unlocks it once maxProgress is reached.
+          const streak = gamification.achievements.find((a) => a.id === "streak_master");
+          gamification.updateAchievementProgress("streak_master", (streak?.progress ?? 0) + 1);
         }, 1000);
       }
       setAmount("");
@@ -117,6 +123,11 @@ export function LoanRepaymentForm({
   };
 
   const handleRepayClick = () => {
+    if (!address) {
+      setError("Connect your wallet before making a repayment.");
+      return;
+    }
+
     if (!validateAmount()) return;
 
     const numAmount = parseAmount(amount);
@@ -130,7 +141,7 @@ export function LoanRepaymentForm({
       await repayment.executeRepayment({
         loanId,
         amount: numAmount,
-        borrowerAddress: address ?? "",
+        borrowerAddress: address,
       });
     });
   };

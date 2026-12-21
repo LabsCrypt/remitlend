@@ -92,6 +92,9 @@ export function useRepaymentOperation(options?: {
 
         transaction.submit(txHash, "Transaction submitted, waiting for confirmation...");
         transaction.confirm("Confirming transaction...");
+
+        await waitForSorobanTransaction(txHash);
+
         transaction.complete(txHash, "Repayment successful!");
 
         await Promise.all([
