@@ -3,7 +3,6 @@ import { jest, describe, it, expect, beforeAll, beforeEach } from '@jest/globals
 let mockQuery: jest.MockedFunction<
   (text: string, params?: unknown[]) => Promise<{ rows: unknown[]; rowCount: number }>
 >;
-let hasUnresolvedLedgerGaps: (contract: string) => Promise<boolean>;
 
 const TEST_CONTRACT_ID = 'CONTRACT001';
 
@@ -21,13 +20,11 @@ beforeAll(async () => {
     TRANSIENT_ERROR_CODES: new Set(['08006', '57P01', '40001']),
   }));
 
-  jest.unstable_mockModule('../ledgerCheckpoints.js', () => ({
-    hasUnresolvedLedgerGaps,
-  }));
-
   const mod = await import('../ledgerCheckpoints.js');
-  hasUnresolvedLedgerGaps = (
-    mod as unknown as { hasUnresolvedLedgerGaps: typeof hasUnresolvedLedgerGaps }
+  const hasUnresolvedLedgerGaps = (
+    mod as unknown as {
+      hasUnresolvedLedgerGaps: (contract: string) => Promise<boolean>
+    }
   ).hasUnresolvedLedgerGaps;
 });
 
