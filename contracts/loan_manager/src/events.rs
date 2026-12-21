@@ -45,7 +45,7 @@
 //! | `batch_receipt` | `("batch_receipt", batch_id: BytesN<32>)` | `Vec<(loan_id: u32, ItemStatus)>` |
 
 use soroban_sdk::{symbol_short, Address, BytesN, Env, String, Symbol, Vec};
-use crate::ItemStatus;
+use crate::{ItemStatus, LoanManager};
 
 /// Emits event when a borrower requests a new loan.
 ///
@@ -455,7 +455,6 @@ pub fn batch_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LoanManager;
     use soroban_sdk::{testutils::Address as _, testutils::Events, FromVal};
 
     #[test]

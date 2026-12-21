@@ -30,8 +30,6 @@ pub trait LendingPoolInterface {
     fn adjust_outstanding(env: Env, token: Address, delta: i128);
     fn distribute_yield(env: Env, from: Address, token: Address, amount: i128);
     fn disburse_loan(env: Env, token: Address, borrower: Address, amount: i128);
-    fn record_loss(env: Env, token: Address, amount: i128);
-    fn record_recovery(env: Env, token: Address, amount: i128);
 }
 
 mod accrual;
@@ -818,34 +816,6 @@ impl LoanManager {
         }
     }
 
-    fn record_pool_loss(env: &Env, token: &Address, amount: i128) {
-        if amount <= 0 {
-            return;
-        }
-
-        let lending_pool = env
-            .storage()
-            .instance()
-            .get::<DataKey, Address>(&DataKey::LendingPool)
-            .expect("lending pool not set");
-        let pool_client = PoolClient::new(env, &lending_pool);
-        pool_client.record_loss(token, &amount);
-    }
-
-    fn restore_pool_loss(env: &Env, token: &Address, amount: i128) {
-        if amount <= 0 {
-            return;
-        }
-
-        let lending_pool = env
-            .storage()
-            .instance()
-            .get::<DataKey, Address>(&DataKey::LendingPool)
-            .expect("lending pool not set");
-        let pool_client = PoolClient::new(env, &lending_pool);
-        pool_client.record_recovery(token, &amount);
-    }
-
     fn borrower_loan_count(env: &Env, borrower: &Address) -> u32 {
         let key = DataKey::BorrowerLoanCount(borrower.clone());
         if env.storage().persistent().has(&key) {
@@ -1136,7 +1106,7 @@ impl LoanManager {
         events::collateral_returned(env, recipient.clone(), loan_id, collateral);
     }
 
-    fn seize_collateral_internal(env: &Env, loan_id: u32) -> i128 {
+    fn seize_collateral_internal(env: &Env, loan_id: u32) {
         use soroban_sdk::token::TokenClient;
 
         let loan_key = DataKey::Loan(loan_id);
@@ -1148,7 +1118,7 @@ impl LoanManager {
 
         let collateral = loan.collateral_amount;
         if collateral <= 0 {
-            return 0;
+            return;
         }
 
         loan.collateral_amount = 0;
@@ -1176,7 +1146,6 @@ impl LoanManager {
         token_client.transfer(&env.current_contract_address(), &lending_pool, &collateral);
 
         events::collateral_liquidated(env, loan_id, collateral);
-        collateral
     }
 
     pub fn initialize(
@@ -2220,10 +2189,6 @@ impl LoanManager {
             );
         }
 
-        let principal_recovered = debt_repaid.min(unpaid_principal);
-        let bad_debt = unpaid_principal.saturating_sub(principal_recovered);
-        Self::record_pool_loss(&env, &token, bad_debt);
-
         events::loan_liquidated(
             &env,
             loan_id,
@@ -3195,12 +3160,7 @@ impl LoanManager {
         env.storage().persistent().set(&loan_key, &loan);
         Self::bump_persistent_ttl(&env, &loan_key);
         Self::decrement_borrower_loan_count(&env, &loan.borrower);
-        let seized_collateral = Self::seize_collateral_internal(&env, loan_id);
-        let bad_debt = remaining_principal
-            .checked_sub(seized_collateral)
-            .unwrap_or(0)
-            .max(0);
-        Self::record_pool_loss(&env, &token, bad_debt);
+        Self::seize_collateral_internal(&env, loan_id);
 
         let nft_contract = Self::nft_contract(&env);
         let nft_client = NftClient::new(&env, &nft_contract);
@@ -3317,8 +3277,6 @@ impl LoanManager {
         loan.collateral_amount = seized;
 
         Self::adjust_total_outstanding(&env, &token, restored_principal);
-        let bad_debt = restored_principal.checked_sub(seized).unwrap_or(0).max(0);
-        Self::restore_pool_loss(&env, &token, bad_debt);
         Self::increment_borrower_loan_count(&env, &borrower);
 
         env.storage().persistent().set(&loan_key, &loan);

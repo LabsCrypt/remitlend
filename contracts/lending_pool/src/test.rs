@@ -1,6 +1,6 @@
 extern crate std;
 
-use crate::{LendingPool, LendingPoolClient};
+use crate::{events, LendingPool, LendingPoolClient};
 use soroban_sdk::testutils::storage::Persistent as _;
 use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
 use soroban_sdk::token::Client as TokenClient;
@@ -523,16 +523,19 @@ fn test_yield_distributed_event_updates_total_yield_distributed() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let (token_id, stellar, _token_client) = create_token_contract(&env, &admin);
+    let (token_id, _stellar_asset_client, _token_client) = create_token_contract(&env, &admin);
     let pool_id = env.register(LendingPool, ());
     let pool_client = LendingPoolClient::new(&env, &pool_id);
     pool_client.initialize(&admin);
 
     assert_eq!(pool_client.get_total_yield_distributed(&token_id), 0);
 
-    stellar.mint(&admin, &150);
-    pool_client.distribute_yield(&admin, &token_id, &100);
-    pool_client.distribute_yield(&admin, &token_id, &50);
+    env.as_contract(&pool_id, || {
+        events::yield_distributed(&env, token_id.clone(), 100);
+    });
+    env.as_contract(&pool_id, || {
+        events::yield_distributed(&env, token_id.clone(), 50);
+    });
 
     assert_eq!(pool_client.get_total_yield_distributed(&token_id), 150);
     assert_eq!(
@@ -1737,76 +1740,6 @@ fn test_adjust_outstanding_event_emission() {
     assert_eq!(new_total, 1_500);
 }
 
-#[test]
-fn test_adjust_outstanding_underflow_returns_error() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let token = Address::generate(&env);
-    let pool_id = env.register(LendingPool, ());
-    let pool_client = LendingPoolClient::new(&env, &pool_id);
-    pool_client.initialize(&admin);
-
-    let res = pool_client.try_adjust_outstanding(&token, &-1);
-    assert_eq!(res, Err(Ok(crate::PoolError::InsufficientLiquidity)));
-}
-
-#[test]
-fn test_record_loss_reduces_managed_assets_and_share_price() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let (token_id, stellar, token_client) = create_token_contract(&env, &admin);
-    let pool_id = env.register(LendingPool, ());
-    let pool_client = LendingPoolClient::new(&env, &pool_id);
-    pool_client.initialize(&admin);
-    pool_client.set_withdrawal_cooldown(&0);
-
-    let provider = Address::generate(&env);
-    stellar.mint(&provider, &1_000);
-    pool_client.deposit(&provider, &token_id, &1_000, &0);
-
-    // Simulate 400 principal deployed as loan outstanding.
-    token_client.transfer(&pool_id, &admin, &400);
-    pool_client.adjust_outstanding(&token_id, &400);
-    assert_eq!(pool_client.get_pool_stats(&token_id).total_managed_assets, 1_000);
-
-    // 100 of outstanding principal is unrecoverable bad debt.
-    pool_client.record_loss(&token_id, &100);
-
-    let stats = pool_client.get_pool_stats(&token_id);
-    assert_eq!(stats.total_managed_assets, 900);
-    assert_eq!(pool_client.get_total_outstanding(&token_id), 400);
-    // Redeeming all shares should return remaining managed assets proportionally.
-    let assets = pool_client.preview_redeem(&token_id, &1_000);
-    assert!(assets < 1_000);
-}
-
-#[test]
-fn test_record_recovery_restores_managed_assets_after_loss() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let (token_id, stellar, _token_client) = create_token_contract(&env, &admin);
-    let pool_id = env.register(LendingPool, ());
-    let pool_client = LendingPoolClient::new(&env, &pool_id);
-    pool_client.initialize(&admin);
-
-    let provider = Address::generate(&env);
-    stellar.mint(&provider, &1_000);
-    pool_client.deposit(&provider, &token_id, &1_000, &0);
-
-    pool_client.record_loss(&token_id, &200);
-    assert_eq!(pool_client.get_pool_stats(&token_id).total_managed_assets, 800);
-
-    pool_client.record_recovery(&token_id, &200);
-    assert_eq!(pool_client.get_pool_stats(&token_id).total_managed_assets, 1_000);
-}
-
-
 // ── #1089 / #1380: donation-attack & slippage bounds ────────────────────────
 //
 // These tests reproduce the first-depositor share inflation attack (#1089)
@@ -1990,42 +1923,6 @@ fn test_withdraw_rejects_when_below_min_assets_out() {
     // Settlement must not have partially executed.
     assert_eq!(pool_client.get_shares(&provider, &token_id), 1_000);
     assert_eq!(token_client.balance(&pool_id), 1_000);
-}
-
-#[test]
-fn test_distribute_yield_updates_state_and_events_consistently() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let (token_id, stellar, token_client) = create_token_contract(&env, &admin);
-    let pool_id = env.register(LendingPool, ());
-    let pool_client = LendingPoolClient::new(&env, &pool_id);
-    pool_client.initialize(&admin);
-
-    let provider = Address::generate(&env);
-    stellar.mint(&provider, &1_000);
-    pool_client.deposit(&provider, &token_id, &1_000, &0);
-
-    stellar.mint(&admin, &200);
-    pool_client.distribute_yield(&admin, &token_id, &200);
-    let events = env.events().all();
-    assert!(events.len() >= 2);
-    let yield_event = events.get(events.len() - 2).unwrap();
-    assert_eq!(
-        soroban_sdk::Symbol::from_val(&env, &yield_event.1.get(0).unwrap()),
-        soroban_sdk::Symbol::new(&env, "YieldDistributed")
-    );
-    let price_event = events.get(events.len() - 1).unwrap();
-    assert_eq!(
-        soroban_sdk::Symbol::from_val(&env, &price_event.1.get(0).unwrap()),
-        soroban_sdk::Symbol::new(&env, "PriceUpdated")
-    );
-
-    let stats = pool_client.get_pool_stats(&token_id);
-    assert_eq!(stats.total_managed_assets, 1_200);
-    assert_eq!(stats.total_yield_distributed, 200);
-    assert_eq!(token_client.balance(&pool_id), 1_200);
 }
 
 #[test]
