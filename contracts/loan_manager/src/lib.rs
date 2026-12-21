@@ -2207,7 +2207,31 @@ impl LoanManager {
         };
 
         let unpaid_principal = Self::remaining_principal(&loan);
-        Self::apply_debt_recovery(&mut loan, debt_repaid);
+
+        let (principal_payment, interest_payment, late_fee_payment) =
+            Self::proportional_repayment_split(&loan, debt_repaid);
+
+        loan.interest_paid = loan
+            .interest_paid
+            .checked_add(interest_payment)
+            .expect("interest paid overflow");
+        loan.accrued_interest = loan
+            .accrued_interest
+            .checked_sub(interest_payment)
+            .expect("accrued interest underflow");
+        loan.late_fee_paid = loan
+            .late_fee_paid
+            .checked_add(late_fee_payment)
+            .expect("late fee paid overflow");
+        loan.accrued_late_fee = loan
+            .accrued_late_fee
+            .checked_sub(late_fee_payment)
+            .expect("accrued late fee underflow");
+        loan.principal_paid = loan
+            .principal_paid
+            .checked_add(principal_payment)
+            .expect("principal paid overflow");
+
         loan.status = LoanStatus::Liquidated;
         loan.collateral_amount = 0;
 
@@ -2224,24 +2248,37 @@ impl LoanManager {
 
         let nft_contract = Self::nft_contract(&env);
         let nft_client = NftClient::new(&env, &nft_contract);
-        nft_client.decrease_score(
-            &loan.borrower,
-            &Self::DEFAULT_SCORE_PENALTY_POINTS,
-            &Some(env.current_contract_address()),
-        );
-        nft_client.record_default(&loan.borrower, &Some(env.current_contract_address()));
+
+        let record_default = collateral_amount < total_debt;
+        if record_default {
+            nft_client.decrease_score(
+                &loan.borrower,
+                &Self::DEFAULT_SCORE_PENALTY_POINTS,
+                &Some(env.current_contract_address()),
+            );
+            nft_client.record_default(&loan.borrower, &Some(env.current_contract.address()));
+        }
 
         let lending_pool: Address = env
             .storage()
             .instance()
             .get(&DataKey::LendingPool)
             .expect("lending pool not set");
-        let token_client = TokenClient::new(&env, &token);
 
-        if debt_repaid > 0 {
-            token_client.transfer(&env.current_contract_address(), &lending_pool, &debt_repaid);
+        if principal_payment > 0 {
+            let token_client = TokenClient::new(&env, &token);
+            token_client.transfer(&env.current_contract_address(), &lending_pool, &principal_payment);
+        }
+        let yield_amount = interest_payment + late_fee_payment;
+        if yield_amount > 0 {
+            PoolClient::new(&env, &lending_pool).distribute_yield(
+                &env.current_contract_address(),
+                &token,
+                &yield_amount,
+            );
         }
         if liquidator_bonus > 0 {
+            let token_client = TokenClient::new(&env, &token);
             token_client.transfer(
                 &env.current_contract_address(),
                 &liquidator,
@@ -2249,6 +2286,7 @@ impl LoanManager {
             );
         }
         if borrower_refund > 0 {
+            let token_client = TokenClient::new(&env, &token);
             token_client.transfer(
                 &env.current_contract_address(),
                 &loan.borrower,
@@ -2256,7 +2294,7 @@ impl LoanManager {
             );
         }
 
-        let principal_recovered = debt_repaid.min(unpaid_principal);
+        let principal_recovered = principal_payment.min(unpaid_principal);
         let bad_debt = unpaid_principal.saturating_sub(principal_recovered);
         Self::record_pool_loss(&env, &token, bad_debt);
 
@@ -2265,7 +2303,7 @@ impl LoanManager {
             loan_id,
             loan.borrower,
             liquidator,
-            debt_repaid,
+            principal_payment,
             liquidator_bonus,
             borrower_refund,
         );
