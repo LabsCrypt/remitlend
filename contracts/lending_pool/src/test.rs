@@ -1,3 +1,5 @@
+extern crate std;
+
 use crate::{LendingPool, LendingPoolClient};
 use soroban_sdk::testutils::storage::Persistent as _;
 use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
@@ -76,6 +78,45 @@ fn test_deposit_flow() {
     // No yield yet — asset value equals shares.
     assert_eq!(pool_client.get_deposit(&provider, &token_id), 3000);
     assert_eq!(pool_client.get_total_shares(&token_id), 3000);
+}
+
+#[test]
+fn test_upgrade_emits_contract_upgraded_with_wasm_hash() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let pool_id = env.register(LendingPool, ());
+    let pool_client = LendingPoolClient::new(&env, &pool_id);
+    pool_client.initialize(&admin);
+
+    let wasm_hash = create_upgrade_hash(&env);
+    let old_version = pool_client.version();
+    // update_current_contract_wasm panics in native tests without a registered wasm;
+    // we only need to assert the emitted event.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.as_contract(&pool_id, || {
+            LendingPool::upgrade(env.clone(), wasm_hash.clone())
+        });
+    }));
+
+    let events = env.events().all();
+    let mut found = false;
+    for i in 0..events.len() {
+        let e = events.get(i).unwrap();
+        let topics = &e.1;
+        if topics.len() == 1 {
+            let name = soroban_sdk::Symbol::from_val(&env, &topics.get(0).unwrap());
+            if name == soroban_sdk::Symbol::new(&env, "ContractUpgraded") {
+                let data: (u32, u32, BytesN<32>) = <(u32, u32, BytesN<32>)>::from_val(&env, &e.2);
+                assert_eq!(data.0, old_version);
+                assert_eq!(data.1, old_version + 1);
+                assert_eq!(data.2, wasm_hash);
+                found = true;
+            }
+        }
+    }
+    assert!(found);
 }
 
 #[test]

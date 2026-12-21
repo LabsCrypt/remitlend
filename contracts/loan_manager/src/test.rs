@@ -1,3 +1,5 @@
+extern crate std;
+
 use crate::{DataKey, Loan, LoanError, LoanManager, LoanManagerClient, LoanStatus};
 use lending_pool::{LendingPool, LendingPoolClient};
 use remittance_nft::{RemittanceNFT, RemittanceNFTClient};
@@ -150,6 +152,41 @@ fn test_upgrade_requires_admin_auth() {
 
     env.mock_auths(&[]);
     manager.upgrade(&create_upgrade_hash(&env));
+}
+
+#[test]
+fn test_upgrade_emits_contract_upgraded_with_wasm_hash() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (manager, _nft_client, _pool, _token, _admin) = setup_test(&env);
+    let wasm_hash = create_upgrade_hash(&env);
+    let old_version = manager.version();
+    // update_current_contract_wasm panics in native tests without a registered wasm;
+    // we only need to assert the emitted event.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.as_contract(&manager.address, || {
+            LoanManager::upgrade(env.clone(), wasm_hash.clone())
+        });
+    }));
+
+    let events = env.events().all();
+    let mut found = false;
+    for i in 0..events.len() {
+        let e = events.get(i).unwrap();
+        let topics = &e.1;
+        if topics.len() == 1 {
+            let name = soroban_sdk::Symbol::from_val(&env, &topics.get(0).unwrap());
+            if name == soroban_sdk::Symbol::new(&env, "ContractUpgraded") {
+                let data: (u32, u32, BytesN<32>) = <(u32, u32, BytesN<32>)>::from_val(&env, &e.2);
+                assert_eq!(data.0, old_version);
+                assert_eq!(data.1, old_version + 1);
+                assert_eq!(data.2, wasm_hash);
+                found = true;
+            }
+        }
+    }
+    assert!(found);
 }
 
 #[test]
@@ -7028,4 +7065,183 @@ fn test_stale_index_is_reported_instead_of_being_used() {
     // still consistent with its accrual state.
     let result = LoanManager::check_index_freshness(0, 1);
     assert!(matches!(result, Ok(())));
+}
+
+#[test]
+fn test_refinance_loan_rejects_zero_new_term() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (manager, nft_client, pool_client, token_id, _admin) = setup_test(&env);
+    let borrower = Address::generate(&env);
+
+    let history_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    nft_client.mint(
+        &borrower,
+        &700,
+        &history_hash,
+        &String::from_str(&env, "ipfs://QmTest"),
+        &create_test_commitment(&env, 1),
+        &None,
+    );
+
+    let stellar_token = StellarAssetClient::new(&env, &token_id);
+    stellar_token.mint(&pool_client, &50_000);
+
+    let loan_id = manager.request_loan(&borrower, &1_000, &17_280);
+    manager.approve_loan(&loan_id);
+
+    stellar_token.mint(&manager.address, &1_000);
+    env.as_contract(&manager.address, || {
+        let key = DataKey::Loan(loan_id);
+        let mut loan: Loan = env.storage().persistent().get(&key).unwrap();
+        loan.collateral_amount = 1_000;
+        env.storage().persistent().set(&key, &loan);
+    });
+
+    let res = manager.try_refinance_loan(&loan_id, &1_000, &0);
+    assert_eq!(res, Err(Ok(LoanError::InvalidTerm)));
+    assert_eq!(manager.get_loan(&loan_id).term_ledgers, 17_280);
+}
+
+#[test]
+fn test_refinance_loan_updates_term_ledgers_and_accrual_uses_new_term() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (manager, nft_client, pool_client, token_id, _admin) = setup_test(&env);
+    let borrower = Address::generate(&env);
+
+    let history_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    nft_client.mint(
+        &borrower,
+        &700,
+        &history_hash,
+        &String::from_str(&env, "ipfs://QmTest"),
+        &create_test_commitment(&env, 1),
+        &None,
+    );
+
+    let stellar_token = StellarAssetClient::new(&env, &token_id);
+    stellar_token.mint(&pool_client, &50_000);
+    stellar_token.mint(&borrower, &10_000);
+
+    env.ledger().set_sequence_number(1);
+    let loan_id = manager.request_loan(&borrower, &1_000, &17_280);
+    manager.approve_loan(&loan_id);
+
+    stellar_token.mint(&manager.address, &1_000);
+    env.as_contract(&manager.address, || {
+        let key = DataKey::Loan(loan_id);
+        let mut loan: Loan = env.storage().persistent().get(&key).unwrap();
+        loan.collateral_amount = 1_000;
+        env.storage().persistent().set(&key, &loan);
+    });
+
+    // Refinance to a shorter term at the same ledger.
+    manager.refinance_loan(&loan_id, &1_000, &8_640);
+    let loan = manager.get_loan(&loan_id);
+    assert_eq!(loan.term_ledgers, 8_640);
+    assert_eq!(loan.due_date, 1 + 8_640);
+
+    // Advance half the new term and confirm interest uses new_term.
+    env.ledger().set_sequence_number(1 + 4_320);
+    let loan_after = manager.get_loan(&loan_id);
+    // Default rate 1200 bps, amount 1000, elapsed 4320, term 8640:
+    // 1000 * 1200 * 4320 / (10_000 * 8640) = 60
+    assert_eq!(loan_after.accrued_interest, 60);
+}
+
+#[test]
+fn test_process_defaults_batch_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (manager, _nft_client, _pool, _token, _admin) = setup_test(&env);
+    let non_admin = Address::generate(&env);
+    let batch_id = BytesN::from_array(&env, &[7u8; 32]);
+    let loan_ids = soroban_sdk::Vec::new(&env);
+
+    let nonce = env.ledger().sequence() as u64 + 1;
+    let res = manager.try_process_defaults_batch(&non_admin, &batch_id, &loan_ids, &nonce, &100);
+    assert_eq!(res, Err(Ok(LoanError::Unauthorized)));
+}
+
+#[test]
+fn test_approve_loans_batch_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (manager, _nft_client, _pool, _token, _admin) = setup_test(&env);
+    let non_admin = Address::generate(&env);
+    let batch_id = BytesN::from_array(&env, &[8u8; 32]);
+    let loan_ids = soroban_sdk::Vec::new(&env);
+
+    let nonce = env.ledger().sequence() as u64 + 1;
+    let res = manager.try_approve_loans_batch(&non_admin, &batch_id, &loan_ids, &nonce, &100);
+    assert_eq!(res, Err(Ok(LoanError::Unauthorized)));
+}
+
+#[test]
+fn test_process_defaults_batch_rejects_non_admin_with_skipped_loan() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (manager, nft_client, pool_client, token_id, _admin) = setup_test(&env);
+    let borrower = Address::generate(&env);
+    let non_admin = Address::generate(&env);
+
+    let history_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    nft_client.mint(
+        &borrower,
+        &700,
+        &history_hash,
+        &String::from_str(&env, "ipfs://QmTest"),
+        &create_test_commitment(&env, 1),
+        &None,
+    );
+    let stellar_token = StellarAssetClient::new(&env, &token_id);
+    stellar_token.mint(&pool_client, &50_000);
+    let loan_id = manager.request_loan(&borrower, &1_000, &17_280);
+    // leave pending so batch would skip it
+
+    let batch_id = BytesN::from_array(&env, &[9u8; 32]);
+    let mut loan_ids = soroban_sdk::Vec::new(&env);
+    loan_ids.push_back(loan_id);
+
+    let nonce = env.ledger().sequence() as u64 + 1;
+    let res = manager.try_process_defaults_batch(&non_admin, &batch_id, &loan_ids, &nonce, &100);
+    assert_eq!(res, Err(Ok(LoanError::Unauthorized)));
+}
+
+#[test]
+fn test_approve_loans_batch_rejects_non_admin_with_skipped_loan() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (manager, nft_client, pool_client, token_id, _admin) = setup_test(&env);
+    let borrower = Address::generate(&env);
+    let non_admin = Address::generate(&env);
+
+    let history_hash = soroban_sdk::BytesN::from_array(&env, &[0u8; 32]);
+    nft_client.mint(
+        &borrower,
+        &700,
+        &history_hash,
+        &String::from_str(&env, "ipfs://QmTest"),
+        &create_test_commitment(&env, 1),
+        &None,
+    );
+    let stellar_token = StellarAssetClient::new(&env, &token_id);
+    stellar_token.mint(&pool_client, &50_000);
+    let loan_id = manager.request_loan(&borrower, &1_000, &17_280);
+    manager.approve_loan(&loan_id); // not pending, so batch would skip
+
+    let batch_id = BytesN::from_array(&env, &[10u8; 32]);
+    let mut loan_ids = soroban_sdk::Vec::new(&env);
+    loan_ids.push_back(loan_id);
+
+    let nonce = env.ledger().sequence() as u64 + 1;
+    let res = manager.try_approve_loans_batch(&non_admin, &batch_id, &loan_ids, &nonce, &100);
+    assert_eq!(res, Err(Ok(LoanError::Unauthorized)));
 }
