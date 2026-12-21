@@ -725,7 +725,7 @@ pub struct PendingUpgrade {
 **Remittance NFT Contract**:
 - `mint`: Only admin or authorized minter (initializes metadata for borrower)
 - `update_score`, `apply_score_delta`, `decrease_score`: Only admin or authorized minters
-- `record_default`, `clear_default`, `seize_collateral`: Only Loan Manager contract
+- `record_default`, `clear_default`, `seize_collateral`, `reverse_default`: Only Loan Manager contract
 - `burn`: Only admin or authorized minters
 - `transfer`: Token owner (guarded against active loans in Loan Manager and transfer cooldown)
 - `authorize_minter`, `revoke_minter`: Only contract admin
@@ -776,6 +776,7 @@ pub struct PendingUpgrade {
 - `withdraw`: Only depositor (subject to withdrawal cooldown and available idle liquidity)
 - `disburse_loan`: Only authorized Loan Manager contract
 - `adjust_outstanding`: Only authorized Loan Manager contract
+- `record_loss`, `record_recovery`: Only authorized Loan Manager contract
 - `distribute_yield`: Yield distributor or contract admin
 - `emergency_withdraw`: Depositor during emergency pause
 - `pause`, `unpause`: Only contract admin
@@ -795,13 +796,15 @@ pub struct PendingUpgrade {
 - `approve_transfer`, `approve_upgrade`: Registered multi-sig signers (idempotent)
 - `finalize_admin_transfer`: Anyone once quorum threshold and timelock are satisfied
 - `cancel_admin_transfer`: Proposer or signers
+- `cancel_upgrade`: Only the governance contract's admin
 - `emergency_cancel_proposal`: Signers or admin
 - `expire_proposal`: Anyone after proposal time-to-live expires
+- `expire_upgrade`: Anyone after upgrade proposal time-to-live expires
 - `execute`: Multi-sig dispatcher once approved
 - `upgrade`: Only the governance contract's admin
 - `accept_target_admins`: Only the governance contract's admin (accepts the admin role on every target after a finalized transfer)
 - `version`, `get_admin`, `get_current_admin`, `get_targets`, `get_signers`, `get_threshold`: Anyone (read-only)
-- `get_pending`, `get_pending_transfer`, `has_pending_transfer`, `get_approval_count`, `has_approved`: Anyone (read-only)
+- `get_pending`, `get_pending_transfer`, `get_pending_upgrade`, `has_pending_transfer`, `get_approval_count`, `has_approved`: Anyone (read-only)
 - `get_timelock_remaining`, `get_proposal_count`: Anyone (read-only)
 
 ## Security Model
