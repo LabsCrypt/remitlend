@@ -1503,3 +1503,33 @@ fn expire_upgrade_fails_with_no_pending() {
     let result = client.try_expire_upgrade(&Address::generate(&env));
     assert_eq!(result, Err(Ok(GovernanceError::NoPendingUpgrade)));
 }
+
+#[test]
+fn approve_transfer_fails_after_proposal_expires() {
+    let (env, client, _admin, _) = setup();
+    let proposed = Address::generate(&env);
+    let signers = generate_signers(&env, 1);
+    let s = signers.get_unchecked(0);
+
+    set_ts(&env, 1_000);
+    client.propose_admin_transfer(&proposed, &signers, &1, &MIN_TIMELOCK_SECONDS);
+
+    set_ts(&env, 1_000 + PROPOSAL_TTL_SECONDS + 1);
+    let result = client.try_approve_transfer(&s);
+    assert_eq!(result, Err(Ok(GovernanceError::ProposalExpired)));
+}
+
+#[test]
+fn approve_upgrade_fails_after_proposal_expires() {
+    let (env, client, _admin, _) = setup();
+    let hash = create_upgrade_hash(&env);
+    let signers = generate_signers(&env, 1);
+    let s = signers.get_unchecked(0);
+
+    set_ts(&env, 1_000);
+    client.propose_upgrade(&hash, &signers, &1, &MIN_TIMELOCK_SECONDS);
+
+    set_ts(&env, 1_000 + PROPOSAL_TTL_SECONDS + 1);
+    let result = client.try_approve_upgrade(&s);
+    assert_eq!(result, Err(Ok(GovernanceError::ProposalExpired)));
+}

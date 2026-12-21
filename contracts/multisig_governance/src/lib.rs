@@ -415,6 +415,12 @@ impl GovernanceContract {
             .instance()
             .get(&KEY_UPGRADE)
             .ok_or(GovernanceError::NoPendingUpgrade)?;
+
+        let now = env.ledger().timestamp();
+        if now >= pending.proposed_at.saturating_add(PROPOSAL_TTL_SECONDS) {
+            return Err(GovernanceError::ProposalExpired);
+        }
+
         if !pending.signers.iter().any(|s| s == signer) {
             return Err(GovernanceError::SignerNotAllowed);
         }
@@ -711,6 +717,12 @@ impl GovernanceContract {
 
         if pending.status != ProposalStatus::Active {
             return Err(GovernanceError::ProposalNotActive);
+        }
+
+        // INV-3: proposal must not have expired
+        let now = env.ledger().timestamp();
+        if now >= pending.proposed_at.saturating_add(PROPOSAL_TTL_SECONDS) {
+            return Err(GovernanceError::ProposalExpired);
         }
 
         let is_valid = pending.signers.iter().any(|s| s == signer);
