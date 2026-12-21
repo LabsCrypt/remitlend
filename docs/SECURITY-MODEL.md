@@ -76,8 +76,8 @@ Defined in `ROLE_SCOPES` in `backend/src/auth/rbac.ts`:
 | Role | Scopes granted |
 |---|---|
 | `admin` | `admin:all` |
-| `lender` | `read:loans`, `read:pool` |
-| `borrower` | `read:loans`, `write:repayment`, `read:score`, `read:notifications`, `write:notifications` |
+| `lender` | `read:loans`, `read:pool`, `write:loans` |
+| `borrower` | `read:loans`, `write:loans`, `read:score`, `read:notifications`, `write:notifications`, `read:remittances`, `write:remittances` |
 
 > **Note:** `lender` does **not** have `write:pool`. Pool write endpoints
 > (`build-deposit`, `build-withdraw`, `build-emergency-withdraw`, `submit`)
@@ -90,7 +90,7 @@ Defined in `ROLE_SCOPES` in `backend/src/auth/rbac.ts`:
 
 ### JWT-authenticated routes (`requireJwtAuth` + `requireScopes`)
 
-| Route group | Role check | Required scope |
+| Route | Role check | Required scope |
 |---|---|---|
 | `GET /api/pool/stats` | `requireLender` | `read:pool` |
 | `GET /api/pool/depositor/:address` | `requireLender` | `read:pool` |
@@ -100,24 +100,57 @@ Defined in `ROLE_SCOPES` in `backend/src/auth/rbac.ts`:
 | `POST /api/pool/build-withdraw` | `requireLender` | `write:pool` |
 | `POST /api/pool/build-emergency-withdraw` | `requireLender` | `write:pool` |
 | `POST /api/pool/submit` | `requireLender` | `write:pool` |
-| `GET /api/loans/*` | — | `read:loans` |
-| `GET /api/indexer/loans/*` | — | `read:loans` |
-| `GET/POST /api/notifications` | — | `read:notifications` / `write:notifications` |
+| `GET /api/loans/borrower/:borrower` | `requireWalletOwnership` | `read:loans` |
+| `GET /api/loans/:loanId` | `requireLoanBorrowerAccess` | `read:loans` |
+| `GET /api/loans/:loanId/amortization-schedule` | `requireLoanBorrowerAccess` | `read:loans` |
+| `GET /api/loans/:loanId/events` | `requireLoanBorrowerAccess` | `read:loans` |
+| `GET /api/indexer/events/borrower/:borrower` | `requireWalletOwnership` | `read:loans` |
+| `GET /api/indexer/events/loan/:loanId` | `requireLoanBorrowerAccess` | `read:loans` |
+| `POST /api/loans/request` | — | `write:loans` |
+| `POST /api/loans/:loanId/build-deposit-collateral` | `requireLoanOwner` | `write:loans` |
+| `POST /api/loans/:loanId/build-release-collateral` | `requireLoanOwner` | `write:loans` |
+| `POST /api/loans/:loanId/build-refinance` | `requireLoanOwner` | `write:loans` |
+| `POST /api/loans/:loanId/submit-refinance` | `requireLoanOwner` | `write:loans` |
+| `POST /api/loans/:loanId/build-extend` | `requireLoanOwner` | `write:loans` |
+| `POST /api/loans/:loanId/liquidate/build` | `requireLoanOwner` | `write:loans` |
+| `POST /api/loans/submit` | — | `write:loans` |
+| `POST /api/loans/:loanId/repay` | `requireLoanOwner` | `write:loans` |
+| `POST /api/loans/:loanId/submit` | `requireLoanOwner` | `write:loans` |
+| `GET /api/score/:userId` | `requireWalletParamMatchesJwt` | `read:score` |
+| `GET /api/score/:userId/breakdown` | `requireWalletParamMatchesJwt` | `read:score` |
+| `GET /api/score/:walletAddress/history` | `requireWalletParamMatchesJwt` | `read:score` |
+| `GET /api/score/:walletAddress/nft` | `requireWalletParamMatchesJwt` | `read:score` |
+| `GET /api/notifications` | — | `read:notifications` |
+| `GET /api/notifications/stream` | — | `read:notifications` |
+| `POST /api/notifications/mark-read` | — | `write:notifications` |
+| `POST /api/notifications/mark-all-read` | — | `write:notifications` |
 | `POST /api/remittances` | — | `write:remittances` |
 | `GET /api/remittances` | — | `read:remittances` |
+| `GET /api/remittances/:id` | — | `read:remittances` |
+| `POST /api/remittances/:id/submit` | — | `write:remittances` |
 
 ### API-key-authenticated routes (`requireApiKey(scope)`)
 
 | Route | Required scope |
 |---|---|
 | `GET /api/admin/loan-disputes` | `admin:disputes` |
-| `POST /api/admin/loan-disputes/:id/resolve` | `admin:disputes` |
+| `POST /api/admin/loan-disputes/:disputeId/resolve` | `admin:disputes` |
 | `POST /api/admin/loans/check-defaults` | `admin:loans` |
-| `GET /api/admin/indexer/*` | `admin:indexer` |
-| `GET /api/events/status` | `admin:indexer` |
+| `POST /api/admin/reindex` | `admin:indexer` |
+| `GET /api/admin/quarantine-events` | `admin:indexer` |
+| `POST /api/admin/quarantine-events/reprocess` | `admin:indexer` |
+| `GET /api/admin/webhooks` | `admin:webhooks` |
+| `POST /api/admin/webhooks` | `admin:webhooks` |
+| `DELETE /api/admin/webhooks/:id` | `admin:webhooks` |
+| `GET /api/admin/webhooks/:id/deliveries` | `admin:webhooks` |
+| `GET /api/admin/webhooks/retry-status` | `admin:webhooks` |
+| `GET /api/indexer/status` | `admin:indexer` |
 | `GET /api/indexer/events/recent` | `admin:indexer` |
-| `GET/POST/DELETE /api/indexer/webhooks/*` | `admin:webhooks` |
-| `GET/POST/DELETE /api/admin/webhooks/*` | `admin:webhooks` |
+| `GET /api/indexer/webhooks` | `admin:webhooks` |
+| `POST /api/indexer/webhooks` | `admin:webhooks` |
+| `DELETE /api/indexer/webhooks/:subscriptionId` | `admin:webhooks` |
+| `GET /api/events/status` | `admin:indexer` |
+| `POST /api/score/update` | `admin:loans` |
 
 ---
 
