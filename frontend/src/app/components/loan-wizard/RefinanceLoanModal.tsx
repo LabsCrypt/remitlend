@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { signTransaction } from "@stellar/freighter-api";
+import { useWallet } from "../providers/WalletProvider";
 import { Modal } from "../ui/Modal";
 import { Input } from "../ui/Input";
 import { Button } from "../ui/Button";
@@ -60,9 +60,13 @@ export function RefinanceLoanModal({
 }: RefinanceLoanModalProps) {
   const isWalletConnected = useWalletStore(selectIsWalletConnected);
   const walletAddress = useWalletStore(selectWalletAddress);
+  const { signTransaction } = useWallet();
   const toast = useContractToast();
 
   const [newPrincipal, setNewPrincipal] = useState<number>(
+    Math.max(1, Math.round(currentPrincipal)),
+  );
+  const [debouncedPrincipal, setDebouncedPrincipal] = useState<number>(
     Math.max(1, Math.round(currentPrincipal)),
   );
   const [termDays, setTermDays] = useState<30 | 60 | 90>(defaultTermDays);
@@ -73,16 +77,29 @@ export function RefinanceLoanModal({
   const wasOpenRef = useRef(isOpen);
   useEffect(() => {
     if (isOpen && !wasOpenRef.current) {
-      setNewPrincipal(Math.max(1, Math.round(currentPrincipal)));
+      const initialPrincipal = Math.max(1, Math.round(currentPrincipal));
+      setNewPrincipal(initialPrincipal);
+      setDebouncedPrincipal(initialPrincipal);
       setTermDays(defaultTermDays);
     }
     wasOpenRef.current = isOpen;
   }, [isOpen, currentPrincipal, defaultTermDays]);
 
-  const previewQuery = useLoanAmortizationPreview({
-    amount: Math.max(1, Math.round(newPrincipal)),
-    termDays,
-  });
+  useEffect(() => {
+    if (!isOpen) return;
+    const timer = setTimeout(() => {
+      setDebouncedPrincipal(Math.max(1, Math.round(newPrincipal)));
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [newPrincipal, isOpen]);
+
+  const previewQuery = useLoanAmortizationPreview(
+    {
+      amount: Math.max(1, Math.round(debouncedPrincipal)),
+      termDays,
+    },
+    { enabled: isOpen },
+  );
 
   const disabled = isSubmitting || !isWalletConnected || !walletAddress;
   const newTermLedgers = useMemo(() => termDays * LEDGERS_PER_DAY, [termDays]);
@@ -110,17 +127,11 @@ export function RefinanceLoanModal({
         newTerm: newTermLedgers,
       });
 
-      const signResult = await signTransaction(built.unsignedTxXdr, {
+      const signedTxXdr = await signTransaction(built.unsignedTxXdr, {
         networkPassphrase: built.networkPassphrase,
       });
 
-      if (signResult.error) {
-        throw new Error(
-          typeof signResult.error === "string" ? signResult.error : "Failed to sign transaction",
-        );
-      }
-
-      const submitted = await submitRefinanceLoanTransaction(loanId, signResult.signedTxXdr);
+      const submitted = await submitRefinanceLoanTransaction(loanId, signedTxXdr);
       if (submitted.status !== "SUCCESS") {
         throw new Error("Transaction failed");
       }

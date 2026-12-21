@@ -496,6 +496,49 @@ describe("useSSE reconnect, auth, parsing and cleanup (#2136)", () => {
       expect(server.fetchMock).toHaveBeenCalledTimes(3);
     });
 
+    it("reports disconnected once retries are exhausted without a fallback handler (#2419)", async () => {
+      install(fail(3));
+      const { result } = renderHook(() => useSSE({ url: URL_A, onMessage: jest.fn() }));
+
+      await advance(1_000); // attempts 1 and 2
+      expect(result.current).toBe("connecting");
+
+      await advance(2_000); // attempt 3 exhausts the retries
+      expect(server.fetchMock).toHaveBeenCalledTimes(3);
+      expect(result.current).toBe("disconnected");
+
+      await advance(120_000);
+      expect(result.current).toBe("disconnected");
+      expect(server.fetchMock).toHaveBeenCalledTimes(3);
+    });
+
+    it("resets the attempt counter and backoff when the url changes (#2419)", async () => {
+      install([...fail(3), ...fail(1), "open"]);
+      const onError = jest.fn();
+      const { result, rerender } = renderHook(
+        ({ url }: { url: string }) => useSSE({ url, onMessage: jest.fn(), onError }),
+        { initialProps: { url: URL_A } },
+      );
+
+      await advance(3_000);
+      expect(result.current).toBe("disconnected");
+      expect(server.fetchMock).toHaveBeenCalledTimes(3);
+
+      rerender({ url: URL_B });
+      await flush();
+      expect(server.fetchMock).toHaveBeenCalledTimes(4);
+      expect(onError).toHaveBeenCalledTimes(4);
+      // A fresh url gets a full retry budget starting from the initial 1s delay.
+      expect(result.current).toBe("connecting");
+
+      await advance(999);
+      expect(server.fetchMock).toHaveBeenCalledTimes(4);
+      await advance(1);
+      expect(server.fetchMock).toHaveBeenCalledTimes(5);
+      expect(server.fetchMock.mock.calls[4][0]).toBe(URL_B);
+      expect(result.current).toBe("connected");
+    });
+
     it("keeps reconnecting after clean closures because every open resets the attempt counter", async () => {
       const onFallbackPoll = jest.fn();
       const { result } = renderHook(() =>

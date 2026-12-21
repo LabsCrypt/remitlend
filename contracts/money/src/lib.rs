@@ -120,6 +120,10 @@ pub fn round_div(num: i128, den: i128, mode: RoundingMode) -> Result<i128, MathE
 /// must be nonzero (unless `total` is zero, in which case every part is
 /// zero).
 pub fn split_pro_rata(env: &Env, total: i128, weights: &Vec<i128>) -> Result<Vec<i128>, MathError> {
+    if total < 0 {
+        return Err(MathError::DriftDetected);
+    }
+
     let n = weights.len();
     let mut parts = Vec::new(env);
     if n == 0 {
@@ -154,9 +158,10 @@ pub fn split_pro_rata(env: &Env, total: i128, weights: &Vec<i128>) -> Result<Vec
     let mut remainders: Vec<(u32, i128)> = Vec::new(env);
     let mut allocated: i128 = 0;
     for (idx, w) in weights.iter().enumerate() {
-        let numerator = total.checked_mul(w).ok_or(MathError::Overflow)?;
-        let floor_part = numerator / weight_sum;
-        let remainder = numerator % weight_sum;
+        // `total * w` is evaluated in a 256-bit intermediate so it cannot
+        // overflow `i128` just because the product doesn't fit, even though
+        // `total` and `w` individually do.
+        let (floor_part, remainder) = accrual::mul_floor_div_rem(total, w, weight_sum)?;
         parts.push_back(floor_part);
         allocated = allocated
             .checked_add(floor_part)
@@ -332,5 +337,32 @@ mod test {
         let w = v(&env, &[0, 0, 0]);
         assert_eq!(split_pro_rata(&env, 100, &w), Err(MathError::DriftDetected));
         assert_eq!(split_pro_rata(&env, 0, &w), Ok(v(&env, &[0, 0, 0])));
+    }
+
+    #[test]
+    fn split_pro_rata_rejects_negative_total() {
+        let env = Env::default();
+        let w = v(&env, &[1, 1]);
+        // A negative total that would otherwise divide evenly (e.g. -2 split
+        // [1, 1] -> [-1, -1]) must still be rejected: split_pro_rata's
+        // documented precondition is that `total` is non-negative.
+        assert_eq!(split_pro_rata(&env, -2, &w), Err(MathError::DriftDetected));
+        assert_eq!(split_pro_rata(&env, -1, &w), Err(MathError::DriftDetected));
+    }
+
+    #[test]
+    fn split_pro_rata_handles_large_i128_without_overflow() {
+        let env = Env::default();
+        // total * weight can exceed i128::MAX (~1.7e38) well before total or
+        // weight individually do; the 256-bit widened product must still
+        // divide correctly instead of reporting a premature Overflow.
+        let total: i128 = 10_000_000_000_000_000_000_000_000; // 1e25
+        let w = v(&env, &[1_000_000_000_000i128, 1_000_000_000_000i128, 1]);
+        let parts = split_pro_rata(&env, total, &w).unwrap();
+        let sum: i128 = parts.iter().sum();
+        assert_eq!(sum, total);
+        for p in parts.iter() {
+            assert!(p >= 0, "no negative allocation");
+        }
     }
 }

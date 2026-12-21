@@ -69,7 +69,7 @@ To run locally:
 ```bash
 # Install k6 (https://k6.io/docs/get-started/installation/)
 # Run against local environment
-TARGET_URL=http://localhost:3000 k6 run scripts/loadtest/baseline.js
+TARGET_URL=http://localhost:3001 k6 run scripts/loadtest/baseline.js
 ```
 
 

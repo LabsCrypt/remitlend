@@ -61,6 +61,11 @@ jobs:
         working-directory: contracts
         run: cargo build --workspace --target wasm32-unknown-unknown
 
+      - name: Build crates workspace
+        if: matrix.language == 'rust'
+        working-directory: crates
+        run: cargo build --workspace
+
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3
         with:

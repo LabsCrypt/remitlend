@@ -84,6 +84,28 @@ describe("useUserStore", () => {
     expect(user?.email).toBe("a@a.com"); // other fields preserved
   });
 
+  it("awards KYC profile-completion XP only once across repeated updates (#2418)", () => {
+    useUserStore.getState().setUser({ id: "u1", email: "a@a.com", kycVerified: false });
+
+    useUserStore.getState().updateUser({ kycVerified: true });
+    expect(useGamificationStore.getState().xp).toBe(30);
+    expect(useGamificationStore.getState().recentXPGain?.reason).toBe("Profile completion");
+
+    useUserStore.getState().updateUser({ kycVerified: true });
+    useUserStore.getState().updateUser({ kycVerified: true, walletAddress: "0xABC" });
+
+    expect(useGamificationStore.getState().xp).toBe(30);
+    expect(useUserStore.getState().user?.walletAddress).toBe("0xABC");
+  });
+
+  it("does not award KYC XP to a user who was already verified (#2418)", () => {
+    useUserStore.getState().setUser({ id: "u1", email: "a@a.com", kycVerified: true });
+
+    useUserStore.getState().updateUser({ kycVerified: true });
+
+    expect(useGamificationStore.getState().xp).toBe(0);
+  });
+
   it("setError stores the error and marks not loading", () => {
     useUserStore.getState().setLoading(true);
     useUserStore.getState().setError("Invalid credentials");

@@ -13,6 +13,7 @@ import { useRepaymentOperation } from "./useRepaymentOperation";
 import { useOptimisticUI } from "./useOptimisticUI";
 import { queryKeys, submitLoanTransaction, useRepayLoan } from "./useApi";
 import { useWallet } from "../components/providers/WalletProvider";
+import { waitForSorobanTransaction } from "../utils/soroban";
 
 jest.mock("./useApi", () => {
   const actual = jest.requireActual("./useApi");
@@ -25,6 +26,10 @@ jest.mock("./useApi", () => {
 
 jest.mock("../components/providers/WalletProvider", () => ({
   useWallet: jest.fn(),
+}));
+
+jest.mock("../utils/soroban", () => ({
+  waitForSorobanTransaction: jest.fn(),
 }));
 
 type RepaymentResult = { txHash: string; status: "success" };
@@ -86,6 +91,7 @@ describe("useRepaymentOperation", () => {
     } as unknown as ReturnType<typeof useRepayLoan>);
 
     jest.mocked(submitLoanTransaction).mockResolvedValue({ txHash: TX_HASH, status: "SUCCESS" });
+    jest.mocked(waitForSorobanTransaction).mockResolvedValue(undefined);
 
     mockSignTransaction = jest.fn().mockResolvedValue(SIGNED_XDR);
     jest
@@ -134,6 +140,66 @@ describe("useRepaymentOperation", () => {
       expect(txState?.status).toBe("confirmed");
       expect(txState?.progress).toBe(100);
       expect(txState?.txHash).toBe(TX_HASH);
+    });
+  });
+
+  describe("on-chain confirmation (#2416)", () => {
+    it("waits for ledger confirmation before completing and invalidating queries", async () => {
+      const confirmation = createDeferred<void>();
+      jest.mocked(waitForSorobanTransaction).mockReturnValue(confirmation.promise);
+      const onSuccess = jest.fn();
+      const { result, queryClient } = createTestHarness({ onSuccess });
+      const invalidateSpy = jest.spyOn(queryClient, "invalidateQueries");
+
+      let attempt: Promise<RepaymentResult> | undefined;
+      act(() => {
+        attempt = result.current.executeRepayment(LOAN);
+      });
+
+      await waitFor(() => expect(waitForSorobanTransaction).toHaveBeenCalledWith(TX_HASH));
+      expect(getRepaymentTxState()?.status).toBe("confirming");
+      expect(result.current.isSuccess).toBe(false);
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      expect(onSuccess).not.toHaveBeenCalled();
+
+      await act(async () => {
+        confirmation.resolve();
+        await expect(attempt).resolves.toEqual({ txHash: TX_HASH, status: "success" });
+      });
+
+      expect(getRepaymentTxState()?.status).toBe("confirmed");
+      expect(result.current.isSuccess).toBe(true);
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.pool.stats() });
+      expect(onSuccess).toHaveBeenCalledWith({ txHash: TX_HASH, status: "success" });
+    });
+
+    it("fails the repayment when the transaction fails on-chain", async () => {
+      jest
+        .mocked(waitForSorobanTransaction)
+        .mockRejectedValue(new Error(`Soroban transaction ${TX_HASH} failed on-chain`));
+      const onSuccess = jest.fn();
+      const onError = jest.fn();
+      const { result, queryClient } = createTestHarness({ onSuccess, onError });
+      const invalidateSpy = jest.spyOn(queryClient, "invalidateQueries");
+
+      let attempt: Promise<RepaymentResult> | undefined;
+      act(() => {
+        attempt = result.current.executeRepayment(LOAN);
+      });
+      const failed = expect(attempt).rejects.toThrow(
+        `Soroban transaction ${TX_HASH} failed on-chain`,
+      );
+      await act(async () => {
+        await failed;
+      });
+
+      expect(onSuccess).not.toHaveBeenCalled();
+      expect(onError).toHaveBeenCalledWith(expect.any(Error));
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      expect(result.current.isSuccess).toBe(false);
+      expect(result.current.isError).toBe(true);
+      expect(result.current.error).toBe(`Soroban transaction ${TX_HASH} failed on-chain`);
+      expect(getRepaymentTxState()?.status).toBe("failed");
     });
   });
 

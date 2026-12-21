@@ -1,3 +1,5 @@
+extern crate std;
+
 use super::*;
 use soroban_sdk::{
     contract, contractimpl, testutils::Address as _, testutils::Events as _,
@@ -34,6 +36,45 @@ fn test_upgrade_requires_admin_auth() {
 
     env.mock_auths(&[]);
     client.upgrade(&create_test_hash(&env, 42));
+}
+
+#[test]
+fn test_upgrade_emits_contract_upgraded_with_wasm_hash() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let contract_id = env.register(RemittanceNFT, ());
+    let client = RemittanceNFTClient::new(&env, &contract_id);
+    client.initialize(&admin);
+
+    let wasm_hash = create_test_hash(&env, 42);
+    let old_version = client.version();
+    // update_current_contract_wasm panics in native tests without a registered wasm;
+    // we only need to assert the emitted event.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.as_contract(&contract_id, || {
+            RemittanceNFT::upgrade(env.clone(), wasm_hash.clone())
+        });
+    }));
+
+    let events = env.events().all();
+    let mut found = false;
+    for i in 0..events.len() {
+        let e = events.get(i).unwrap();
+        let topics = &e.1;
+        if topics.len() == 1 {
+            let name = Symbol::from_val(&env, &topics.get(0).unwrap());
+            if name == Symbol::new(&env, "ContractUpgraded") {
+                let data: (u32, u32, BytesN<32>) = <(u32, u32, BytesN<32>)>::from_val(&env, &e.2);
+                assert_eq!(data.0, old_version);
+                assert_eq!(data.1, old_version + 1);
+                assert_eq!(data.2, wasm_hash);
+                found = true;
+            }
+        }
+    }
+    assert!(found);
 }
 
 #[test]
@@ -340,30 +381,39 @@ fn test_backward_compatibility_migration() {
         env.storage().persistent().set(&score_key, &750u32);
     });
 
-    // get_score should migrate and return the score
+    // get_score is a pure view: it synthesizes the score from the legacy
+    // entry but must not migrate (write) storage as a side effect.
     assert_eq!(client.get_score(&user), 750);
 
-    // get_metadata should return migrated metadata with default hash
+    // get_metadata likewise returns migrated-looking metadata without
+    // writing anything.
     let metadata = client.get_metadata(&user).unwrap();
     assert_eq!(metadata.score, 750);
     // Verify default hash (all zeros)
     let expected_default_hash = BytesN::from_array(&env, &[0u8; 32]);
     assert_eq!(metadata.history_hash, expected_default_hash);
 
-    // Verify old Score key is removed after migration
+    // Verify the read-only calls above left storage untouched: the legacy
+    // Score key is still present and no Metadata key was written.
+    env.as_contract(&contract_id, || {
+        assert!(env.storage().persistent().has(&score_key));
+
+        let metadata_key = DataKey::Metadata(user.clone());
+        assert!(!env.storage().persistent().has(&metadata_key));
+    });
+
+    // A write entrypoint (update_score) performs the real migration.
+    client.update_score(&user, &5_000_000_000, &None);
+    assert_eq!(client.get_score(&user), 755); // 750 + 5 points (500/100)
+
+    // Verify migration happened and metadata is updated.
     env.as_contract(&contract_id, || {
         assert!(!env.storage().persistent().has(&score_key));
 
-        // Verify Metadata key exists after migration
         let metadata_key = DataKey::Metadata(user.clone());
         assert!(env.storage().persistent().has(&metadata_key));
     });
 
-    // Update score should work on migrated data
-    client.update_score(&user, &5_000_000_000, &None);
-    assert_eq!(client.get_score(&user), 755); // 750 + 5 points (500/100)
-
-    // Verify metadata still exists and is updated
     let updated_metadata = client.get_metadata(&user).unwrap();
     assert_eq!(updated_metadata.score, 755);
 }
@@ -584,17 +634,13 @@ fn test_decrease_score_never_raises_a_sub_minimum_score() {
     let client = RemittanceNFTClient::new(&env, &contract_id);
 
     client.initialize(&admin);
-    // `mint` clamps to MIN_CREDIT_SCORE, so drive the score below the floor via
-    // the reachable adjustment path (legacy `Score` state can also be sub-300).
-    client.mint(
-        &user,
-        &300,
-        &create_test_hash(&env, 9),
-        &create_test_uri(&env),
-        &create_test_commitment(&env, 1),
-        &None,
-    );
-    client.apply_score_delta(&user, &-100, &None);
+    // `mint` clamps to MIN_CREDIT_SCORE, so seed legacy `Score` state directly
+    // at a sub-floor value.
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::Score(user.clone()), &200u32);
+    });
     assert_eq!(client.get_score(&user), 200);
 
     client.decrease_score(&user, &50, &None);
@@ -3405,8 +3451,7 @@ fn test_mint_enforces_metadata_uri_minimum_length() {
 
     client.initialize(&admin);
 
-    // A bare "ipfs://" is 7 bytes: the only URI the kept length floor rejects
-    // that the prefix check on its own would accept, so pin the behaviour.
+    // A bare "ipfs://" is 7 bytes: the length floor rejects it outright.
     let bare_ipfs_user = Address::generate(&env);
     let result = client.try_mint(
         &bare_ipfs_user,
@@ -3418,8 +3463,9 @@ fn test_mint_enforces_metadata_uri_minimum_length() {
     );
     assert_eq!(result, Err(Ok(NftError::InvalidMetadataUri)));
 
-    // "https://" is the longest accepted prefix (8 bytes) and therefore the
-    // shortest URI that clears both checks.
+    // A bare "https://" is exactly 8 bytes — long enough to clear the length
+    // floor and match the accepted prefix, but it names no content. #2371:
+    // this used to mint successfully; it must be rejected like bare ipfs://.
     let bare_https_user = Address::generate(&env);
     let result = client.try_mint(
         &bare_https_user,
@@ -3427,6 +3473,30 @@ fn test_mint_enforces_metadata_uri_minimum_length() {
         &create_test_hash(&env, 6),
         &String::from_str(&env, "https://"),
         &create_test_commitment(&env, 6),
+        &None,
+    );
+    assert_eq!(result, Err(Ok(NftError::InvalidMetadataUri)));
+
+    // The shortest URIs that actually carry content after each prefix are
+    // accepted.
+    let ipfs_with_content_user = Address::generate(&env);
+    let result = client.try_mint(
+        &ipfs_with_content_user,
+        &500,
+        &create_test_hash(&env, 7),
+        &String::from_str(&env, "ipfs://a"),
+        &create_test_commitment(&env, 7),
+        &None,
+    );
+    assert!(result.is_ok());
+
+    let https_with_content_user = Address::generate(&env);
+    let result = client.try_mint(
+        &https_with_content_user,
+        &500,
+        &create_test_hash(&env, 8),
+        &String::from_str(&env, "https://a"),
+        &create_test_commitment(&env, 8),
         &None,
     );
     assert!(result.is_ok());

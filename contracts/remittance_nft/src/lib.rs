@@ -201,6 +201,10 @@ impl RemittanceNFT {
         minter: Option<Address>,
     ) -> Result<(), NftError> {
         Self::assert_not_paused(env)?;
+        Self::require_minter_authorization(env, minter)
+    }
+
+    fn require_minter_authorization(env: &Env, minter: Option<Address>) -> Result<(), NftError> {
         if let Some(minter_addr) = minter {
             minter_addr.require_auth();
             let key = DataKey::AuthorizedMinter(minter_addr);
@@ -300,20 +304,21 @@ impl RemittanceNFT {
             .publish((symbol_short!("MntAuth"), minter.clone()), ());
     }
 
-    /// True when `uri` begins with `"ipfs://"` or `"https://"`.
+    /// If `uri` begins with `"ipfs://"` or `"https://"`, returns the length of
+    /// the matched prefix; otherwise `None`.
     ///
     /// `String` cannot be sliced, and `String::copy_into_slice` insists on a
     /// buffer matching the *whole* string, so the leading bytes are read with the
     /// very host call `copy_into_slice` delegates to -
     /// `EnvBase::string_copy_to_slice`, which fills the destination slice from a
     /// given offset. `read_len` never exceeds `uri.len()`, so the copy cannot trap.
-    fn has_accepted_metadata_uri_prefix(env: &Env, uri: &String) -> bool {
+    fn accepted_metadata_uri_prefix_len(env: &Env, uri: &String) -> Option<usize> {
         const IPFS_PREFIX: &[u8] = b"ipfs://";
         const HTTPS_PREFIX: &[u8] = b"https://";
 
         let uri_len = uri.len() as usize;
         if uri_len < IPFS_PREFIX.len() {
-            return false;
+            return None;
         }
 
         let read_len = core::cmp::min(uri_len, Self::LONGEST_URI_PREFIX_LEN);
@@ -321,25 +326,34 @@ impl RemittanceNFT {
         let _ = env.string_copy_to_slice(uri.to_object(), Val::U32_ZERO, &mut buf[..read_len]);
 
         let head = &buf[..read_len];
-        head.starts_with(IPFS_PREFIX) || head.starts_with(HTTPS_PREFIX)
+        if head.starts_with(HTTPS_PREFIX) {
+            Some(HTTPS_PREFIX.len())
+        } else if head.starts_with(IPFS_PREFIX) {
+            Some(IPFS_PREFIX.len())
+        } else {
+            None
+        }
     }
 
     /// Validate the metadata URI of a user's NFT.
     ///
-    /// The URI must start with `"ipfs://"` or `"https://"`; anything else is
-    /// rejected with `InvalidMetadataUri`, however long it is. Full RFC 3986
-    /// parsing, content addressing and CID validation are deliberately out of
-    /// scope: the scheme prefix *is* the acceptance rule, applied uniformly to
-    /// every caller (`mint`, `admin_remint`, `update_metadata_uri`).
+    /// The URI must start with `"ipfs://"` or `"https://"` followed by at least
+    /// one more byte of content; anything else is rejected with
+    /// `InvalidMetadataUri`, however long it is. Full RFC 3986 parsing, content
+    /// addressing and CID validation are deliberately out of scope: the scheme
+    /// prefix *is* the acceptance rule, applied uniformly to every caller
+    /// (`mint`, `admin_remint`, `update_metadata_uri`).
     fn validate_metadata_uri(env: &Env, uri: &String) -> Result<(), NftError> {
-        // A bare scheme such as "ipfs://" names no content, and anything shorter
-        // cannot carry a scheme at all; both were rejected before the prefix check
-        // existed, so keep rejecting them.
+        // A bare scheme such as "ipfs://" or "https://" names no content, and
+        // anything shorter cannot carry a scheme at all; both are rejected.
         if uri.len() < Self::LONGEST_URI_PREFIX_LEN as u32 {
             return Err(NftError::InvalidMetadataUri);
         }
 
-        if !Self::has_accepted_metadata_uri_prefix(env, uri) {
+        let prefix_len = Self::accepted_metadata_uri_prefix_len(env, uri)
+            .ok_or(NftError::InvalidMetadataUri)?;
+
+        if uri.len() as usize <= prefix_len {
             return Err(NftError::InvalidMetadataUri);
         }
 
@@ -350,6 +364,35 @@ impl RemittanceNFT {
         String::from_str(env, "")
     }
 
+    /// Pure read of a user's metadata, synthesizing it from a legacy `Score`
+    /// entry if no `Metadata` entry exists yet. Unlike
+    /// [`Self::get_or_migrate_metadata`], this never writes to storage (no
+    /// migration, no TTL bump), so it is safe to call from read-only view
+    /// entrypoints (`get_metadata`, `get_metadata_uri`, `get_score`),
+    /// including under `simulateTransaction`.
+    fn peek_metadata(env: &Env, user: &Address) -> Option<RemittanceMetadata> {
+        let metadata_key = DataKey::Metadata(user.clone());
+        if let Some(metadata) = env.storage().persistent().get(&metadata_key) {
+            return Some(metadata);
+        }
+
+        let score_key = DataKey::Score(user.clone());
+        if let Some(score) = env.storage().persistent().get::<DataKey, u32>(&score_key) {
+            return Some(RemittanceMetadata {
+                score,
+                history_hash: Self::default_history_hash(env),
+                metadata_uri: Self::default_metadata_uri(env),
+            });
+        }
+
+        None
+    }
+
+    /// Read a user's metadata, migrating a legacy `Score` entry to the
+    /// `Metadata` schema in storage if that's all that exists. Only call this
+    /// from write entrypoints that intend to persist the migration as part of
+    /// their own state change; view entrypoints must use
+    /// [`Self::peek_metadata`] instead.
     fn get_or_migrate_metadata(env: &Env, user: &Address) -> Option<RemittanceMetadata> {
         let metadata_key = DataKey::Metadata(user.clone());
         if let Some(metadata) = env.storage().persistent().get(&metadata_key) {
@@ -558,7 +601,7 @@ impl RemittanceNFT {
             .set(&DataKey::Version, &new_version);
         env.events().publish(
             (Symbol::new(&env, "ContractUpgraded"),),
-            (old_version, new_version),
+            (old_version, new_version, new_wasm_hash.clone()),
         );
         env.deployer().update_current_contract_wasm(new_wasm_hash);
     }
@@ -794,12 +837,12 @@ impl RemittanceNFT {
 
     /// Get the metadata (score and history hash) for a user's NFT
     pub fn get_metadata(env: Env, user: Address) -> Option<RemittanceMetadata> {
-        Self::get_or_migrate_metadata(&env, &user)
+        Self::peek_metadata(&env, &user)
     }
 
     /// Get the metadata URI for a user's NFT
     pub fn get_metadata_uri(env: Env, user: Address) -> Option<String> {
-        Self::get_or_migrate_metadata(&env, &user).map(|metadata| metadata.metadata_uri)
+        Self::peek_metadata(&env, &user).map(|metadata| metadata.metadata_uri)
     }
 
     /// Update the metadata URI for a user's NFT (admin function)
@@ -831,7 +874,7 @@ impl RemittanceNFT {
     /// Get the score for a user.
     /// Returns 0 if the user has no NFT.
     pub fn get_score(env: Env, user: Address) -> u32 {
-        Self::get_or_migrate_metadata(&env, &user)
+        Self::peek_metadata(&env, &user)
             .map(|metadata| metadata.score)
             .unwrap_or(0)
     }
@@ -984,12 +1027,13 @@ impl RemittanceNFT {
         delta: i32,
         minter: Option<Address>,
     ) -> Result<(), NftError> {
-        Self::assert_not_paused(&env)?;
         Self::require_admin_or_authorized_minter(&env, minter)?;
+        Self::apply_score_delta_internal(&env, &user, delta)
+    }
 
+    fn apply_score_delta_internal(env: &Env, user: &Address, delta: i32) -> Result<(), NftError> {
         let metadata_key = DataKey::Metadata(user.clone());
-        let mut metadata =
-            Self::get_or_migrate_metadata(&env, &user).ok_or(NftError::NftNotFound)?;
+        let mut metadata = Self::get_or_migrate_metadata(env, user).ok_or(NftError::NftNotFound)?;
 
         let old_score = metadata.score as i64;
         let next_score = old_score + delta as i64;
@@ -1004,16 +1048,16 @@ impl RemittanceNFT {
         metadata.score = next_score_u32;
 
         env.storage().persistent().set(&metadata_key, &metadata);
-        Self::bump_persistent_ttl(&env, &metadata_key);
+        Self::bump_persistent_ttl(env, &metadata_key);
         Self::append_score_history(
-            &env,
-            &user,
+            env,
+            user,
             previous_score,
             metadata.score,
             symbol_short!("ADJ"),
         );
         env.events()
-            .publish((symbol_short!("ScoreUpd"), user), metadata.score);
+            .publish((symbol_short!("ScoreUpd"), user.clone()), metadata.score);
         Ok(())
     }
 
@@ -1141,8 +1185,11 @@ impl RemittanceNFT {
     /// too late. Nothing here can be used to mint or restore a burned NFT.
     pub fn clear_default(env: Env, user: Address, minter: Option<Address>) -> Result<(), NftError> {
         Self::require_admin_or_authorized_minter(&env, minter)?;
+        Self::clear_default_internal(&env, &user)
+    }
 
-        if !Self::has_active_nft(&env, &user) {
+    fn clear_default_internal(env: &Env, user: &Address) -> Result<(), NftError> {
+        if !Self::has_active_nft(env, user) {
             return Ok(());
         }
 
@@ -1160,7 +1207,7 @@ impl RemittanceNFT {
             env.storage().persistent().remove(&default_key);
         } else {
             env.storage().persistent().set(&default_key, &remaining);
-            Self::bump_persistent_ttl(&env, &default_key);
+            Self::bump_persistent_ttl(env, &default_key);
         }
 
         let seized_key = DataKey::Seized(user.clone());
@@ -1171,9 +1218,29 @@ impl RemittanceNFT {
         }
 
         env.events()
-            .publish((symbol_short!("DefClr"), user), remaining);
+            .publish((symbol_short!("DefClr"), user.clone()), remaining);
 
         Ok(())
+    }
+
+    /// Atomically apply the RemittanceNFT side of a default reversal (#2365).
+    ///
+    /// Admin or authorized-minter only. Unlike [`Self::apply_score_delta`] and
+    /// [`Self::clear_default`], this remediation path is deliberately
+    /// pause-exempt: an emergency pause freezes new activity but must not
+    /// freeze correction of a wrongful default (mirrors
+    /// `LoanManager::reverse_default`). It restores `score_delta` to the
+    /// borrower's score and decrements the default count / clears the seized
+    /// flag in one call.
+    pub fn reverse_default(
+        env: Env,
+        user: Address,
+        score_delta: i32,
+        minter: Option<Address>,
+    ) -> Result<(), NftError> {
+        Self::require_minter_authorization(&env, minter)?;
+        Self::apply_score_delta_internal(&env, &user, score_delta)?;
+        Self::clear_default_internal(&env, &user)
     }
 
     pub fn burn(env: Env, user: Address, minter: Option<Address>) -> Result<(), NftError> {
@@ -1471,10 +1538,13 @@ impl RemittanceNFT {
     /// Returns the 32-byte SHA-256 commitment (preimage || salt) stored at mint.
     pub fn get_recipient_commitment(env: Env, user: Address) -> Result<BytesN<32>, NftError> {
         let key = DataKey::RecipientCommitment(user);
-        env.storage()
+        let commitment = env
+            .storage()
             .persistent()
             .get(&key)
-            .ok_or(NftError::CommitmentMissing)
+            .ok_or(NftError::CommitmentMissing)?;
+        Self::bump_persistent_ttl(&env, &key);
+        Ok(commitment)
     }
 
     pub fn is_paused(env: Env) -> bool {

@@ -6,7 +6,7 @@ use remittance_nft::{
     DataKey as RemittanceDataKey, RemittanceMetadata, RemittanceNFT, RemittanceNFTClient,
 };
 use soroban_sdk::testutils::Address as _;
-use soroban_sdk::{Address, BytesN, Env, IntoVal, Symbol, Val};
+use soroban_sdk::{Address, BytesN, Env, IntoVal, String, Symbol, Val};
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 
@@ -110,6 +110,8 @@ fuzz_target!(|data: FuzzAction| {
             let user = Address::generate(&env);
             let minter = minter_id.map(|_| Address::generate(&env));
             let history_hash = BytesN::from_array(&env, &[0u8; 32]);
+            let metadata_uri = String::from_str(&env, "ipfs://test");
+            let recipient_commitment = BytesN::from_array(&env, &[0u8; 32]);
 
             if let Some(ref m) = minter {
                 nft_client.authorize_minter(m);
@@ -119,7 +121,14 @@ fuzz_target!(|data: FuzzAction| {
                 &env,
                 nft_client,
                 "mint",
-                (user, initial_score, history_hash, minter)
+                (
+                    user,
+                    initial_score,
+                    history_hash,
+                    metadata_uri,
+                    recipient_commitment,
+                    minter
+                )
             );
 
             if result.is_ok() {
@@ -131,7 +140,8 @@ fuzz_target!(|data: FuzzAction| {
                 );
 
                 if let Some(md) = metadata {
-                    assert_eq!(md.score, initial_score, "Score should match initial score");
+                    let expected_score = initial_score.clamp(300, 850);
+                    assert_eq!(md.score, expected_score, "Score should match clamped initial score");
                 }
 
                 // Verify invariant: duplicate mint should fail
@@ -139,7 +149,14 @@ fuzz_target!(|data: FuzzAction| {
                     &env,
                     nft_client,
                     "mint",
-                    (user, initial_score, history_hash, minter)
+                    (
+                        user,
+                        initial_score,
+                        history_hash,
+                        metadata_uri,
+                        recipient_commitment,
+                        minter
+                    )
                 );
                 assert!(result.is_err(), "Duplicate mint should fail");
             }

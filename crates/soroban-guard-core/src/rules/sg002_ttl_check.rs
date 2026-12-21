@@ -15,7 +15,7 @@ impl TtlExtensionRule {
     fn check_function(
         &self,
         function: &ImplItemFn,
-        helpers: &HashMap<String, (bool, bool)>,
+        helpers: &HashMap<String, (bool, bool, bool, bool)>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         if !is_public(&function.vis) {
@@ -68,15 +68,26 @@ impl Rule for TtlExtensionRule {
             })
             .collect();
 
-        // Resolve which helper functions extend TTL (transitively), so calls
-        // like `Self::bump_persistent_ttl(&env, &key)` count as an extension.
-        let mut helpers: HashMap<String, (bool, bool)> = HashMap::new();
+        // Resolve which helper functions use and/or extend TTL for each
+        // storage kind (transitively), so a public function that merely
+        // delegates to a helper — e.g. `Self::bump_persistent_ttl(&env, &key)`
+        // for the extension side, or an unbumped `Self::read_score(&env, &k)`
+        // for the usage side — is checked as if the storage call were
+        // inline. Tracking only the extends_* flags (and not uses_*) would
+        // let a public entrypoint dodge SG002 just by moving an un-bumped
+        // `env.storage().persistent()`/`instance()` call into a helper.
+        let mut helpers: HashMap<String, (bool, bool, bool, bool)> = HashMap::new();
         for _ in 0..=functions.len() {
             let mut changed = false;
             for function in &functions {
                 let entry = {
                     let calls = StorageCalls::scan(function, &helpers);
-                    (calls.extends_persistent_ttl, calls.extends_instance_ttl)
+                    (
+                        calls.uses_persistent,
+                        calls.uses_instance,
+                        calls.extends_persistent_ttl,
+                        calls.extends_instance_ttl,
+                    )
                 };
                 if helpers.get(&function.sig.ident.to_string()) != Some(&entry) {
                     helpers.insert(function.sig.ident.to_string(), entry);
@@ -121,7 +132,7 @@ enum StorageKind {
 }
 
 struct StorageCalls<'h> {
-    helpers: &'h HashMap<String, (bool, bool)>,
+    helpers: &'h HashMap<String, (bool, bool, bool, bool)>,
     locals: HashMap<String, StorageKind>,
     uses_persistent: bool,
     extends_persistent_ttl: bool,
@@ -130,7 +141,7 @@ struct StorageCalls<'h> {
 }
 
 impl<'h> StorageCalls<'h> {
-    fn scan(function: &ImplItemFn, helpers: &'h HashMap<String, (bool, bool)>) -> Self {
+    fn scan(function: &ImplItemFn, helpers: &'h HashMap<String, (bool, bool, bool, bool)>) -> Self {
         let mut calls = StorageCalls {
             helpers,
             locals: HashMap::new(),
@@ -176,9 +187,13 @@ impl<'ast, 'h> Visit<'ast> for StorageCalls<'h> {
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         if let syn::Expr::Path(path) = &*call.func {
             if let Some(segment) = path.path.segments.last() {
-                if let Some(&(persistent, instance)) = self.helpers.get(&segment.ident.to_string()) {
-                    self.extends_persistent_ttl |= persistent;
-                    self.extends_instance_ttl |= instance;
+                if let Some(&(uses_persistent, uses_instance, extends_persistent, extends_instance)) =
+                    self.helpers.get(&segment.ident.to_string())
+                {
+                    self.uses_persistent |= uses_persistent;
+                    self.uses_instance |= uses_instance;
+                    self.extends_persistent_ttl |= extends_persistent;
+                    self.extends_instance_ttl |= extends_instance;
                 }
             }
         }
@@ -237,6 +252,19 @@ mod tests {
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].function, "unbumped");
+    }
+
+    #[test]
+    fn flags_public_function_delegating_unbumped_storage_read_to_a_helper() {
+        // A public function with no direct `.persistent()`/`.instance()`
+        // call of its own, but which calls a private helper that reads
+        // persistent storage and never bumps its TTL, must still be
+        // flagged — moving the storage call into a helper must not be a
+        // way to dodge SG002.
+        let result = diagnostics(include_str!("fixtures/sg002_helper_missing_ttl.rs"));
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].function, "get_score");
     }
 
     #[test]

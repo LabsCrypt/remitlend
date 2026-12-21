@@ -3,6 +3,7 @@ import { query, withAdvisoryLock } from '../db/connection.js';
 import { notificationService } from '../services/notificationService.js';
 import { jobMetricsService } from '../services/jobMetricsService.js';
 import logger from '../utils/logger.js';
+import { fromStroops } from '../money/decimal.js';
 
 let scheduledTask: ReturnType<typeof cron.schedule> | null = null;
 let inFlight = false;
@@ -30,16 +31,19 @@ export function startLoanDueCheckCron() {
       await withAdvisoryLock('remitlend:loan-due-check', async () => {
         logger.withContext().info('Running loan due check cron...');
 
-        // Find loans where a repayment is due in the next 24 hours
-        // This is a simplified query; in a real app, you'd check against a repayment schedule table
         const result = await query(`
-        SELECT le.loan_id, le.address, le.amount
+        SELECT le.loan_id, le.address, le.amount, le.term_ledgers, le.ledger_closed_at,
+               COALESCE(ext.due_ledger, le.term_ledgers) AS effective_term_ledgers,
+               COALESCE(SUM(re.amount), 0) AS total_repaid
         FROM contract_events le
+        LEFT JOIN (
+          SELECT loan_id, MAX(due_ledger) AS due_ledger
+          FROM contract_events
+          WHERE event_type = 'LoanExtended'
+          GROUP BY loan_id
+        ) ext ON ext.loan_id = le.loan_id
+        LEFT JOIN contract_events re ON re.loan_id = le.loan_id AND re.event_type = 'LoanRepaid'
         WHERE le.event_type = 'LoanApproved'
-          AND NOT EXISTS (
-            SELECT 1 FROM contract_events re 
-            WHERE re.loan_id = le.loan_id AND re.event_type = 'LoanRepaid'
-          )
           AND NOT EXISTS (
             SELECT 1 FROM contract_events de
             WHERE de.loan_id = le.loan_id AND de.event_type IN ('LoanDefaulted', 'LoanLiquidated', 'CollateralLiquidated')
@@ -48,11 +52,13 @@ export function startLoanDueCheckCron() {
             SELECT 1 FROM notifications n
             WHERE n.loan_id = le.loan_id AND n.type = 'repayment_due' AND n.created_at > NOW() - INTERVAL '24 hours'
           )
-          AND le.ledger_closed_at < NOW() - INTERVAL '30 days' -- Simplified due logic
+        GROUP BY le.loan_id, le.address, le.amount, le.term_ledgers, le.ledger_closed_at, ext.due_ledger
+        HAVING COALESCE(SUM(re.amount), 0) < le.amount
+           AND le.ledger_closed_at < NOW() - INTERVAL '1 second' * (COALESCE(ext.due_ledger, le.term_ledgers) * 5 - 86400)
       `);
 
         for (const loan of result.rows) {
-          const formattedAmount = Number(loan.amount) / 10_000_000;
+          const formattedAmount = fromStroops(BigInt(loan.amount));
           await notificationService.createNotification({
             userId: loan.address,
             type: 'repayment_due',

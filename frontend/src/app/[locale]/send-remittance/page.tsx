@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useLocale } from "next-intl";
 import { ArrowLeft } from "lucide-react";
@@ -13,11 +13,23 @@ export default function SendRemittancePage() {
   const locale = useLocale();
   const isConnected = useWalletStore(selectIsWalletConnected);
   const [isSubmitted, setIsSubmitted] = useState(false);
+  const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (redirectTimerRef.current) {
+        clearTimeout(redirectTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleSuccess = () => {
     setIsSubmitted(true);
+    if (redirectTimerRef.current) {
+      clearTimeout(redirectTimerRef.current);
+    }
     // Redirect to remittances page after 2 seconds
-    setTimeout(() => {
+    redirectTimerRef.current = setTimeout(() => {
       router.push(`/${locale}/remittances`);
     }, 2000);
   };
@@ -155,7 +167,7 @@ export default function SendRemittancePage() {
           <p className="text-sm text-zinc-600 dark:text-zinc-400">
             Need help?
             <a
-              href="#"
+              href="mailto:support@remitlend.io"
               className="ml-1 text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300 focus-visible:ring-2 focus-visible:ring-focus-ring rounded px-1"
             >
               Contact Support
