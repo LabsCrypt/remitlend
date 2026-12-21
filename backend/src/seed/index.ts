@@ -6,7 +6,8 @@ import { SCORES_TABLE } from '../db/scoresTable.js';
 dotenv.config();
 
 // eslint-disable-next-line prettier/prettier
-type NotificationType = 'loan_approved' | 'repayment_due' | 'repayment_confirmed' | 'loan_defaulted' | 'score_changed';
+type NotificationType =
+  'loan_approved' | 'repayment_due' | 'repayment_confirmed' | 'loan_defaulted' | 'score_changed';
 
 interface DevUser {
   userId: string;
