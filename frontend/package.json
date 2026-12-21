@@ -19,7 +19,7 @@
     "prepare": "husky"
   },
   "dependencies": {
-    "@sentry/nextjs": "^10.46.0",
+    "@sentry/nextjs": "^11.28.0",
     "@serwist/next": "^9.6.0",
     "@serwist/precaching": "^9.6.0",
     "@serwist/sw": "^9.6.0",
