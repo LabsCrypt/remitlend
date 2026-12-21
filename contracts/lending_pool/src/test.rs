@@ -1,4 +1,4 @@
-use crate::{events, LendingPool, LendingPoolClient};
+use crate::{LendingPool, LendingPoolClient};
 use soroban_sdk::testutils::storage::Persistent as _;
 use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
 use soroban_sdk::token::Client as TokenClient;
@@ -1737,7 +1737,7 @@ fn test_record_loss_reduces_managed_assets_and_share_price() {
 
     let stats = pool_client.get_pool_stats(&token_id);
     assert_eq!(stats.total_managed_assets, 900);
-    assert_eq!(stats.total_outstanding, 400);
+    assert_eq!(pool_client.get_total_outstanding(&token_id), 400);
     // Redeeming all shares should return remaining managed assets proportionally.
     let assets = pool_client.preview_redeem(&token_id, &1_000);
     assert!(assets < 1_000);
@@ -1967,16 +1967,24 @@ fn test_distribute_yield_updates_state_and_events_consistently() {
     pool_client.deposit(&provider, &token_id, &1_000, &0);
 
     stellar.mint(&admin, &200);
-    let before = env.events().all().len();
     pool_client.distribute_yield(&admin, &token_id, &200);
+    let events = env.events().all();
+    assert!(events.len() >= 2);
+    let yield_event = events.get(events.len() - 2).unwrap();
+    assert_eq!(
+        soroban_sdk::Symbol::from_val(&env, &yield_event.1.get(0).unwrap()),
+        soroban_sdk::Symbol::new(&env, "YieldDistributed")
+    );
+    let price_event = events.get(events.len() - 1).unwrap();
+    assert_eq!(
+        soroban_sdk::Symbol::from_val(&env, &price_event.1.get(0).unwrap()),
+        soroban_sdk::Symbol::new(&env, "PriceUpdated")
+    );
 
     let stats = pool_client.get_pool_stats(&token_id);
     assert_eq!(stats.total_managed_assets, 1_200);
     assert_eq!(stats.total_yield_distributed, 200);
     assert_eq!(token_client.balance(&pool_id), 1_200);
-
-    let events = env.events().all();
-    assert!(events.len() > before);
 }
 
 #[test]

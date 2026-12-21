@@ -1,4 +1,3 @@
-use crate::DataKey;
 use soroban_sdk::{Address, Env, Symbol};
 
 /// Emitted when a provider deposits assets and receives LP shares.

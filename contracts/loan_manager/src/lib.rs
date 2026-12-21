@@ -23,13 +23,15 @@ pub trait RateOracleInterface {
     fn get_rate(env: Env, borrower: Address, amount: i128, score: u32) -> u32;
 }
 
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[contractclient(name = "PoolClient")]
+pub trait LendingPoolInterface {
+    fn is_paused(env: Env) -> bool;
+    fn pool_balance(env: Env, token: Address) -> i128;
     fn adjust_outstanding(env: Env, token: Address, delta: i128);
     fn distribute_yield(env: Env, from: Address, token: Address, amount: i128);
     fn disburse_loan(env: Env, token: Address, borrower: Address, amount: i128);
-    fn record_loss(env: Env, token: Address, amount: i128) -> Result<(), ()>;
-    fn record_recovery(env: Env, token: Address, amount: i128) -> Result<(), ()>;
+    fn record_loss(env: Env, token: Address, amount: i128);
+    fn record_recovery(env: Env, token: Address, amount: i128);
 }
 
 mod accrual;
@@ -810,7 +812,6 @@ impl LoanManager {
             .get::<DataKey, Address>(&DataKey::LendingPool)
         {
             let pool_client = PoolClient::new(env, &lending_pool);
-            pool_client
             pool_client.adjust_outstanding(token, &delta);
         }
     }

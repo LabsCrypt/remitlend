@@ -1268,18 +1268,13 @@ impl LendingPool {
         }
 
         let total_managed = Self::total_managed_assets(&env, &token);
-        let updated = total_managed
-            .checked_sub(amount)
-            .ok_or(PoolError::InvalidAmount)?;
-        if updated < 0 {
-            return Err(PoolError::InsufficientLiquidity);
-        }
+        let updated = total_managed.saturating_sub(amount);
 
         Self::set_total_managed_assets(&env, &token, updated);
         Self::bump_instance_ttl(&env);
         price_updated(
             &env,
-            token,
+            token.clone(),
             env.ledger().sequence(),
             updated,
             Self::total_shares(&env, &token),
@@ -1310,7 +1305,7 @@ impl LendingPool {
         Self::bump_instance_ttl(&env);
         price_updated(
             &env,
-            token,
+            token.clone(),
             env.ledger().sequence(),
             updated,
             Self::total_shares(&env, &token),
