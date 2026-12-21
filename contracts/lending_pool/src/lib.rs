@@ -278,6 +278,7 @@ impl LendingPool {
     }
 
     fn read_depositor_count(env: &Env, token: &Address) -> u32 {
+        Self::bump_instance_ttl(env);
         env.storage()
             .instance()
             .get(&DataKey::DepositorCount(token.clone()))
@@ -821,23 +822,26 @@ impl LendingPool {
             return Err(PoolError::InvalidAmount);
         }
 
-        TokenClient::new(&env, &token).transfer(&from, &env.current_contract_address(), &amount);
-
         let total_managed = Self::total_managed_assets(&env, &token);
         let updated = total_managed
             .checked_add(amount)
-            .expect("total managed assets overflow");
+            .ok_or(PoolError::InvalidAmount)?;
+        let total_yield = Self::total_yield_distributed(&env, &token)
+            .checked_add(amount)
+            .ok_or(PoolError::InvalidAmount)?;
+        let total_shares = Self::total_shares(&env, &token);
+        let ledger_seq = env.ledger().sequence();
+
         Self::set_total_managed_assets(&env, &token, updated);
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalYieldDistributed(token.clone()), &total_yield);
         Self::bump_instance_ttl(&env);
 
+        TokenClient::new(&env, &token).transfer(&from, &env.current_contract_address(), &amount);
+
         yield_distributed(&env, token.clone(), amount);
-        price_updated(
-            &env,
-            token.clone(),
-            env.ledger().sequence(),
-            updated,
-            Self::total_shares(&env, &token),
-        );
+        price_updated(&env, token, ledger_seq, updated, total_shares);
         Ok(())
     }
 
@@ -1214,7 +1218,7 @@ impl LendingPool {
         Ok(())
     }
 
-    pub fn adjust_outstanding(env: Env, token: Address, delta: i128) {
+    pub fn adjust_outstanding(env: Env, token: Address, delta: i128) -> Result<(), PoolError> {
         if let Some(lm) = Self::get_loan_manager(env.clone()) {
             lm.require_auth();
         } else {
@@ -1222,7 +1226,7 @@ impl LendingPool {
         }
 
         if delta == 0 {
-            return;
+            return Ok(());
         }
 
         // #1356: delta must be added, not subtracted — a positive delta means
@@ -1232,15 +1236,81 @@ impl LendingPool {
         let current = Self::read_total_outstanding(&env, &token);
         let updated = current
             .checked_add(delta)
-            .expect("total outstanding overflow");
-
+            .ok_or(PoolError::InvalidAmount)?;
         if updated < 0 {
-            panic!("total outstanding underflow");
+            return Err(PoolError::InsufficientLiquidity);
         }
 
         env.storage().instance().set(&key, &updated);
         Self::bump_instance_ttl(&env);
         events::outstanding_adjusted(&env, token, delta, updated);
+        Ok(())
+    }
+
+    /// Write down `amount` of unrecovered principal loss from managed assets.
+    ///
+    /// Called by the LoanManager when a default or underwater liquidation
+    /// leaves the pool with less recoverable value than the outstanding
+    /// principal it had been carrying. This keeps share price aligned with
+    /// actual recoverable assets.
+    pub fn record_loss(env: Env, token: Address, amount: i128) -> Result<(), PoolError> {
+        if let Some(lm) = Self::get_loan_manager(env.clone()) {
+            lm.require_auth();
+        } else {
+            Self::admin(&env).require_auth();
+        }
+
+        if amount == 0 {
+            return Ok(());
+        }
+        if amount < 0 {
+            return Err(PoolError::InvalidAmount);
+        }
+
+        let total_managed = Self::total_managed_assets(&env, &token);
+        let updated = total_managed.saturating_sub(amount);
+
+        Self::set_total_managed_assets(&env, &token, updated);
+        Self::bump_instance_ttl(&env);
+        price_updated(
+            &env,
+            token.clone(),
+            env.ledger().sequence(),
+            updated,
+            Self::total_shares(&env, &token),
+        );
+        Ok(())
+    }
+
+    /// Restore previously written-down managed assets when a default is reversed.
+    pub fn record_recovery(env: Env, token: Address, amount: i128) -> Result<(), PoolError> {
+        if let Some(lm) = Self::get_loan_manager(env.clone()) {
+            lm.require_auth();
+        } else {
+            Self::admin(&env).require_auth();
+        }
+
+        if amount == 0 {
+            return Ok(());
+        }
+        if amount < 0 {
+            return Err(PoolError::InvalidAmount);
+        }
+
+        let total_managed = Self::total_managed_assets(&env, &token);
+        let updated = total_managed
+            .checked_add(amount)
+            .ok_or(PoolError::InvalidAmount)?;
+        Self::set_total_managed_assets(&env, &token, updated);
+        Self::bump_instance_ttl(&env);
+        price_updated(
+            &env,
+            token.clone(),
+            env.ledger().sequence(),
+            updated,
+            Self::total_shares(&env, &token),
+        );
+        Ok(())
     }
 
     pub fn pool_balance(env: Env, token: Address) -> i128 {
