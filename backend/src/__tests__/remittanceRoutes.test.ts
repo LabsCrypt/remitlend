@@ -8,6 +8,8 @@ process.env.JWT_SECRET = 'test-jwt-secret-min-32-chars-long!!';
 const SENDER = Keypair.random().publicKey();
 const OTHER_USER = Keypair.random().publicKey();
 const RECIPIENT = Keypair.random().publicKey();
+// POST /remittances/:id/submit validates the path id as a UUID (#2386).
+const SUBMIT_REMITTANCE_ID = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
 
 const mockCreateRemittance = jest.fn();
 const mockGetRemittance = jest.fn();
@@ -247,7 +249,7 @@ describe('Remittance Routes JWT Authentication & Authorization', () => {
 
     it('returns 401 when Authorization header is missing', async () => {
       const res = await request(app)
-        .post('/api/remittances/remit-123/submit')
+        .post(`/api/remittances/${SUBMIT_REMITTANCE_ID}/submit`)
         .send({ signedXdr: validSignedXdr });
       expect(res.status).toBe(401);
     });
@@ -272,7 +274,7 @@ describe('Remittance Routes JWT Authentication & Authorization', () => {
       });
 
       const res = await request(app)
-        .post('/api/remittances/remit-123/submit')
+        .post(`/api/remittances/${SUBMIT_REMITTANCE_ID}/submit`)
         .set('Authorization', `Bearer ${token}`)
         .send({ signedXdr: validSignedXdr });
 
@@ -291,12 +293,24 @@ describe('Remittance Routes JWT Authentication & Authorization', () => {
       (mockGetRemittance as jest.Mock).mockResolvedValue(mockRemittance);
 
       const res = await request(app)
-        .post('/api/remittances/remit-123/submit')
+        .post(`/api/remittances/${SUBMIT_REMITTANCE_ID}/submit`)
         .set('Authorization', `Bearer ${token}`)
         .send({ signedXdr: validSignedXdr });
 
       expect(res.status).toBe(403);
       expect(res.body.message).toContain('do not have access');
+    });
+
+    it('returns 400 for a non-UUID path id before any lookup runs', async () => {
+      const token = createAuthToken(SENDER);
+
+      const res = await request(app)
+        .post('/api/remittances/remit-123/submit')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ signedXdr: validSignedXdr });
+
+      expect(res.status).toBe(400);
+      expect(mockGetRemittance).not.toHaveBeenCalled();
     });
   });
 });

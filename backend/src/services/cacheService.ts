@@ -187,8 +187,8 @@ return 0
     try {
       await this.ensureConnected();
       const batch: string[] = [];
-      for await (const key of this.client!.scanIterator({ MATCH: pattern, COUNT: 100 })) {
-        batch.push(key);
+      for await (const scannedKeys of this.client!.scanIterator({ MATCH: pattern, COUNT: 100 })) {
+        batch.push(...scannedKeys);
         if (batch.length >= 100) {
           await this.client!.del(batch.splice(0, batch.length));
         }
