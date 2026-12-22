@@ -33,6 +33,63 @@ const parseLastEventId = (req: Request): string | null => {
   return null;
 };
 
+interface ReplayCursor {
+  found: boolean;
+  id: number | null;
+}
+
+/**
+ * Resolve the Last-Event-ID header to its insertion id before replaying.
+ * If the client supplies an unknown/expired cursor, callers skip the replay
+ * rather than falling back to id > 0 and replaying the oldest history.
+ */
+const resolveReplayCursor = async (lastEventId: string | null): Promise<ReplayCursor> => {
+  if (!lastEventId) {
+    return { found: true, id: null };
+  }
+
+  const cursorResult = await query(
+    `SELECT id FROM contract_events WHERE event_id = $1 LIMIT 1`,
+    [lastEventId],
+  );
+  const row = cursorResult.rows[0] as { id?: unknown } | undefined;
+  const id = typeof row?.id === 'number' ? row.id : Number(row?.id);
+
+  if (!row || row.id === undefined || row.id === null || !Number.isFinite(id)) {
+    return { found: false, id: null };
+  }
+
+  return { found: true, id };
+};
+
+const fetchReplayEvents = async (
+  borrower: string | undefined,
+  cursorId: number | null,
+): Promise<DbEventRow[]> => {
+  if (borrower) {
+    const replayEvents = await query(
+      `SELECT event_id, event_type, loan_id, address, amount, ledger, ledger_closed_at, tx_hash
+         FROM contract_events
+         WHERE address = $1
+           AND ($2::bigint IS NULL OR id > $2)
+         ORDER BY id ASC
+         LIMIT $3`,
+      [borrower, cursorId, REPLAY_LIMIT],
+    );
+    return replayEvents.rows as DbEventRow[];
+  }
+
+  const replayEvents = await query(
+    `SELECT event_id, event_type, loan_id, address, amount, ledger, ledger_closed_at, tx_hash
+       FROM contract_events
+       WHERE ($1::bigint IS NULL OR id > $1)
+       ORDER BY id ASC
+       LIMIT $2`,
+    [cursorId, REPLAY_LIMIT],
+  );
+  return replayEvents.rows as DbEventRow[];
+};
+
 /**
  * GET /api/events/stream?borrower=G...
  *
@@ -78,25 +135,16 @@ export const streamEvents = asyncHandler(async (req: Request, res: Response) => 
     // Send replay events first (if Last-Event-ID is provided), otherwise
     // send recent events for initial context.
     try {
-      const replayEvents = await query(
-        `SELECT event_id, event_type, loan_id, address, amount, ledger, ledger_closed_at, tx_hash
-           FROM contract_events
-           WHERE address = $1
-             AND (
-               $2::text IS NULL
-               OR id > COALESCE((SELECT id FROM contract_events WHERE event_id = $2), 0)
-             )
-           ORDER BY id ASC
-           LIMIT $3`,
-        [borrower, lastEventId, REPLAY_LIMIT],
-      );
-
-      if (replayEvents.rows.length > 0) {
-        for (const row of replayEvents.rows) {
-          eventStreamService.sendEvent(res, mapLoanEventRow(row as DbEventRow));
+      const cursor = await resolveReplayCursor(lastEventId);
+      if (cursor.found) {
+        const replayEvents = await fetchReplayEvents(borrower, cursor.id);
+        if (replayEvents.length > 0) {
+          for (const row of replayEvents) {
+            eventStreamService.sendEvent(res, mapLoanEventRow(row));
+          }
+        } else if (!lastEventId) {
+          res.write(`event: init\ndata: ${JSON.stringify({ type: 'init', replayed: 0 })}\n\n`);
         }
-      } else if (!lastEventId) {
-        res.write(`event: init\ndata: ${JSON.stringify({ type: 'init', replayed: 0 })}\n\n`);
       }
     } catch (err) {
       logger.withContext().error('SSE replay fetch error', { borrower, lastEventId, err });
@@ -105,21 +153,11 @@ export const streamEvents = asyncHandler(async (req: Request, res: Response) => 
     unsubscribe = eventStreamService.subscribeAddress(userKey, borrower, res);
   } else {
     try {
-      const replayEvents = await query(
-        `SELECT event_id, event_type, loan_id, address, amount, ledger, ledger_closed_at, tx_hash
-           FROM contract_events
-           WHERE (
-             $1::text IS NULL
-             OR id > COALESCE((SELECT id FROM contract_events WHERE event_id = $1), 0)
-           )
-           ORDER BY id ASC
-           LIMIT $2`,
-        [lastEventId, REPLAY_LIMIT],
-      );
-
-      if (replayEvents.rows.length > 0) {
-        for (const row of replayEvents.rows) {
-          eventStreamService.sendEvent(res, mapLoanEventRow(row as DbEventRow));
+      const cursor = await resolveReplayCursor(lastEventId);
+      if (cursor.found) {
+        const replayEvents = await fetchReplayEvents(undefined, cursor.id);
+        for (const row of replayEvents) {
+          eventStreamService.sendEvent(res, mapLoanEventRow(row));
         }
       }
     } catch (err) {

@@ -237,31 +237,33 @@ describe('GET /api/events/stream success paths (#1854)', () => {
   });
 
   it('replays contract_events rows for Last-Event-ID before subscribing', async () => {
-    mockQuery.mockResolvedValue({
-      rows: [
-        {
-          event_id: 'evt-100',
-          event_type: 'LoanRepaid',
-          loan_id: 42,
-          address: BORROWER_KEY,
-          amount: '10000000',
-          ledger: 5001,
-          ledger_closed_at: '2026-03-01T00:00:00Z',
-          tx_hash: '0xabc100',
-        },
-        {
-          event_id: 'evt-101',
-          event_type: 'LoanRequested',
-          loan_id: 43,
-          address: BORROWER_KEY,
-          amount: '25000000',
-          ledger: 5002,
-          ledger_closed_at: '2026-03-02T00:00:00Z',
-          tx_hash: '0xabc101',
-        },
-      ],
-      rowCount: 2,
-    });
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ id: 99 }], rowCount: 1 })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            event_id: 'evt-100',
+            event_type: 'LoanRepaid',
+            loan_id: 42,
+            address: BORROWER_KEY,
+            amount: '10000000',
+            ledger: 5001,
+            ledger_closed_at: '2026-03-01T00:00:00Z',
+            tx_hash: '0xabc100',
+          },
+          {
+            event_id: 'evt-101',
+            event_type: 'LoanRequested',
+            loan_id: 43,
+            address: BORROWER_KEY,
+            amount: '25000000',
+            ledger: 5002,
+            ledger_closed_at: '2026-03-02T00:00:00Z',
+            tx_hash: '0xabc101',
+          },
+        ],
+        rowCount: 2,
+      });
 
     const stream = openSseStream(`/api/events/stream?borrower=${BORROWER_KEY}`, {
       ...bearer(BORROWER_KEY),
@@ -282,11 +284,16 @@ describe('GET /api/events/stream success paths (#1854)', () => {
     expect(stream.raw).toContain(`"address":"${BORROWER_KEY}"`);
     expect(stream.raw).not.toContain('event: init');
 
-    expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining('FROM contract_events'), [
-      BORROWER_KEY,
-      'evt-prev',
-      100,
-    ]);
+    expect(mockQuery).toHaveBeenNthCalledWith(
+      1,
+      expect.stringContaining('WHERE event_id = $1'),
+      ['evt-prev'],
+    );
+    expect(mockQuery).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining('FROM contract_events'),
+      [BORROWER_KEY, 99, 100],
+    );
 
     stream.destroy();
   });
