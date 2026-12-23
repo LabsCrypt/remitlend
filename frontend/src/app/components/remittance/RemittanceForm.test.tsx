@@ -2,6 +2,34 @@ import React from "react";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { RemittanceForm } from "../remittance/RemittanceForm";
+import enMessages from "../../../../messages/en.json";
+
+jest.mock("next-intl", () => ({
+  useTranslations: (namespace: string) => {
+    const nsMessages = (enMessages as Record<string, unknown>)[namespace] as Record<string, unknown> | undefined;
+    const resolveKey = (obj: Record<string, unknown> | undefined, key: string): string | undefined => {
+      const parts = key.split(".");
+      let cur: unknown = obj;
+      for (const part of parts) {
+        if (cur && typeof cur === "object" && part in (cur as Record<string, unknown>)) {
+          cur = (cur as Record<string, unknown>)[part];
+        } else {
+          return undefined;
+        }
+      }
+      return typeof cur === "string" ? cur : undefined;
+    };
+    return (key: string, values?: Record<string, unknown>) => {
+      let msg = resolveKey(nsMessages, key) ?? key;
+      if (values) {
+        for (const [k, v] of Object.entries(values)) {
+          msg = msg.replace(new RegExp(`\\{${k}\\}`, "g"), String(v));
+        }
+      }
+      return msg;
+    };
+  },
+}));
 
 // Mock the dependencies
 jest.mock("../../hooks/useApi", () => ({

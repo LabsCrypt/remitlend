@@ -408,5 +408,99 @@
     "cancelledTitle": "Pago cancelado",
     "cancelledMessage": "Cancelaste el flujo de pago.",
     "cancelledGuidance": "No se envió ningún pago. Actualiza el monto e inténtalo de nuevo."
+  },
+  "RemittancesPage": {
+    "eyebrow": "Transferencias",
+    "title": "Historial de Remesas",
+    "connectPromptTitle": "Historial de Remesas",
+    "connectPromptDescription": "Conecta tu billetera para ver tu historial de transferencias transfronterizas.",
+    "newRemittance": "Nueva Remesa",
+    "summaryAriaLabel": "Estadísticas resumidas",
+    "stats": {
+      "totalRemitted": "Total Remitido",
+      "totalRemittedSub": "{count} transferencias completadas en esta página",
+      "averageAmount": "Monto Promedio",
+      "averageAmountSub": "por transferencia completada en esta página",
+      "transferFrequency": "Frecuencia de Transferencias",
+      "transferFrequencyValue": "{rate}/mes",
+      "transferFrequencySub": "promedio por mes en esta página",
+      "creditScoreImpact": "Impacto en Puntaje Crediticio",
+      "creditScoreImpactValue": "+{points} pts",
+      "creditScoreImpactSub": "del historial visible de remesas"
+    },
+    "filters": {
+      "statusTitle": "Estado",
+      "searchPlaceholder": "Buscar por destinatario o moneda...",
+      "searchAriaLabel": "Buscar remesas",
+      "all": "Todos",
+      "fromDate": "Desde Fecha",
+      "toDate": "Hasta Fecha",
+      "minAmount": "Monto Mínimo",
+      "maxAmount": "Monto Máximo"
+    },
+    "statuses": {
+      "completed": "Completada",
+      "pending": "Pendiente",
+      "processing": "Procesando",
+      "failed": "Fallida"
+    },
+    "tableAriaLabel": "Historial de remesas",
+    "errorLoading": "Error al cargar las remesas. Por favor, inténtalo de nuevo.",
+    "empty": {
+      "filteredTitle": "Ninguna remesa coincide con tus filtros",
+      "filteredDescription": "Nada coincide con la búsqueda o el rango de fechas o montos actual. Intenta ampliar o limpiar los filtros.",
+      "defaultTitle": "Aún no hay remesas",
+      "defaultDescription": "Tus transferencias transfronterizas aparecerán aquí una vez que envíes tu primera remesa.",
+      "sendFirst": "Envía tu primera remesa"
+    },
+    "columns": {
+      "recipient": "Destinatario",
+      "amount": "Monto",
+      "currency": "Moneda",
+      "date": "Fecha",
+      "status": "Estado"
+    },
+    "paginationSummary": "Mostrando {count} remesas en la página {page}"
+  },
+  "RemittanceForm": {
+    "title": "Enviar Remesa",
+    "recipientLabel": "Dirección del Destinatario",
+    "recipientPlaceholder": "G... (clave pública de Stellar)",
+    "recipientHelper": "Ingresa la clave pública de Stellar del destinatario (56 caracteres comenzando con G)",
+    "tokenLabel": "Token",
+    "tokenHelper": "Selecciona la moneda para la remesa",
+    "amountLabel": "Monto",
+    "amountPlaceholder": "0.00",
+    "amountHelperFallback": "Se admiten hasta {decimals} decimales.",
+    "requiredField": "Campo obligatorio",
+    "memoLabel": "Memo",
+    "optional": "(opcional)",
+    "memoPlaceholder": "Agrega una nota para el destinatario (máx. 28 bytes)",
+    "memoByteCounter": "{count}/28 bytes",
+    "beforeSendingTitle": "Antes de enviar:",
+    "beforeSendingTip1": "Verifica dos veces la dirección del destinatario",
+    "beforeSendingTip2": "Revisa la vista previa de la transacción",
+    "beforeSendingTip3": "Confirma que tienes saldo suficiente",
+    "processing": "Procesando...",
+    "reviewAndSend": "Revisar y Enviar",
+    "aboutTitle": "Acerca de las Remesas",
+    "aboutPoint1": "Las remesas ayudan a construir tu historial crediticio",
+    "aboutPoint2": "Los fondos están asegurados en la blockchain de Stellar",
+    "aboutPoint3": "Las transacciones suelen confirmarse en segundos",
+    "errors": {
+      "recipientRequired": "La dirección del destinatario es obligatoria",
+      "invalidAddress": "Formato de dirección Stellar inválido (debe tener 56 caracteres y comenzar con G)",
+      "amountRequired": "El monto es obligatorio",
+      "amountPositive": "El monto debe ser mayor que 0",
+      "memoTooLong": "El memo debe tener 28 bytes o menos (límite MEMO_TEXT de Stellar)"
+    },
+    "toasts": {
+      "validationErrorTitle": "Error de Validación",
+      "validationErrorDescription": "Por favor corrige los errores en el formulario",
+      "successTitle": "¡Éxito!",
+      "successDescription": "Remesa enviada correctamente",
+      "errorTitle": "Error",
+      "sendFailed": "Error al enviar la remesa"
+    }
   }
 }

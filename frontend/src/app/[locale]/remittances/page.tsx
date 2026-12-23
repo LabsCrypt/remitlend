@@ -13,7 +13,7 @@ import {
   DollarSign,
   Search,
 } from "lucide-react";
-import { useLocale } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import {
   useWalletStore,
   selectIsWalletConnected,
@@ -32,25 +32,25 @@ import { formatCurrency } from "../../components/borrower/loanFormatters";
 
 const STATUS_CONFIG: Record<
   Remittance["status"],
-  { label: string; icon: React.ElementType; className: string }
+  { labelKey: "completed" | "pending" | "processing" | "failed"; icon: React.ElementType; className: string }
 > = {
   completed: {
-    label: "Completed",
+    labelKey: "completed",
     icon: CheckCircle2,
     className: "bg-green-50 text-green-700 dark:bg-green-500/10 dark:text-green-400",
   },
   pending: {
-    label: "Pending",
+    labelKey: "pending",
     icon: Clock,
     className: "bg-yellow-50 text-yellow-700 dark:bg-yellow-500/10 dark:text-yellow-400",
   },
   processing: {
-    label: "Processing",
+    labelKey: "processing",
     icon: Clock,
     className: "bg-blue-50 text-blue-700 dark:bg-blue-500/10 dark:text-blue-400",
   },
   failed: {
-    label: "Failed",
+    labelKey: "failed",
     icon: XCircle,
     className: "bg-red-50 text-red-700 dark:bg-red-500/10 dark:text-red-400",
   },
@@ -64,15 +64,16 @@ const PAGE_SIZE = 20;
 const SEARCH_DEBOUNCE_MS = 300;
 
 function ConnectWalletPrompt() {
+  const t = useTranslations("RemittancesPage");
   return (
     <main className="flex min-h-[60vh] flex-col items-center justify-center gap-6 p-8">
       <div className="rounded-2xl bg-zinc-50 p-6 dark:bg-zinc-900">
         <SendHorizontal className="h-12 w-12 text-indigo-600 dark:text-indigo-400" />
       </div>
       <div className="text-center">
-        <h1 className="text-2xl font-bold text-zinc-900 dark:text-zinc-50">Remittance History</h1>
+        <h1 className="text-2xl font-bold text-zinc-900 dark:text-zinc-50">{t("connectPromptTitle")}</h1>
         <p className="mt-2 max-w-md text-zinc-500 dark:text-zinc-400">
-          Connect your wallet to view your cross-border transfer history.
+          {t("connectPromptDescription")}
         </p>
       </div>
     </main>
@@ -81,6 +82,7 @@ function ConnectWalletPrompt() {
 
 export default function RemittancesPage() {
   const locale = useLocale();
+  const t = useTranslations("RemittancesPage");
   const isConnected = useWalletStore(selectIsWalletConnected);
   const address = useWalletStore(selectWalletAddress);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
@@ -180,10 +182,10 @@ export default function RemittancesPage() {
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <p className="text-sm font-semibold uppercase tracking-widest text-indigo-600">
-            Transfers
+            {t("eyebrow")}
           </p>
           <h1 className="mt-1 text-3xl font-bold text-zinc-900 dark:text-zinc-50">
-            Remittance History
+            {t("title")}
           </h1>
           <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
             {address ? `${address.slice(0, 6)}...${address.slice(-4)}` : ""}
@@ -194,39 +196,41 @@ export default function RemittancesPage() {
           className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-indigo-700"
         >
           <ArrowUpRight className="h-4 w-4" />
-          New Remittance
+          {t("newRemittance")}
         </Link>
       </header>
 
       <ErrorBoundary scope="remittance stats" variant="section">
         <section
-          aria-label="Summary Statistics"
+          aria-label={t("summaryAriaLabel")}
           className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4"
         >
           {[
             {
-              label: "Total Remitted",
+              label: t("stats.totalRemitted"),
               value: stats ? formatCurrency(stats.totalRemitted) : "—",
               icon: DollarSign,
-              sub: `${stats?.count ?? 0} completed transfers on this page`,
+              sub: t("stats.totalRemittedSub", { count: stats?.count ?? 0 }),
             },
             {
-              label: "Average Amount",
+              label: t("stats.averageAmount"),
               value: stats ? formatCurrency(stats.avgAmount) : "—",
               icon: TrendingUp,
-              sub: "per completed transfer on this page",
+              sub: t("stats.averageAmountSub"),
             },
             {
-              label: "Transfer Frequency",
-              value: stats ? `${stats.frequency.toFixed(1)}/mo` : "—",
+              label: t("stats.transferFrequency"),
+              value: stats
+                ? t("stats.transferFrequencyValue", { rate: stats.frequency.toFixed(1) })
+                : "—",
               icon: Calendar,
-              sub: "average per month on this page",
+              sub: t("stats.transferFrequencySub"),
             },
             {
-              label: "Credit Score Impact",
-              value: stats ? `+${stats.count * 5} pts` : "—",
+              label: t("stats.creditScoreImpact"),
+              value: stats ? t("stats.creditScoreImpactValue", { points: stats.count * 5 }) : "—",
               icon: ArrowUpRight,
-              sub: "from visible remittance history",
+              sub: t("stats.creditScoreImpactSub"),
             },
           ].map((item) => (
             <article
@@ -250,7 +254,7 @@ export default function RemittancesPage() {
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <Filter className="h-4 w-4" />
-            Status
+            {t("filters.statusTitle")}
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -260,8 +264,8 @@ export default function RemittancesPage() {
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-400" />
               <input
                 type="text"
-                placeholder="Search by recipient or currency..."
-                aria-label="Search remittances"
+                placeholder={t("filters.searchPlaceholder")}
+                aria-label={t("filters.searchAriaLabel")}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 className="w-full rounded-lg border border-zinc-200 bg-white pl-10 pr-4 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-50"
@@ -280,7 +284,7 @@ export default function RemittancesPage() {
                   }`}
                   aria-pressed={statusFilter === s}
                 >
-                  {s === "all" ? "All" : STATUS_CONFIG[s].label}
+                  {s === "all" ? t("filters.all") : t(`statuses.${STATUS_CONFIG[s].labelKey}`)}
                 </button>
               ))}
             </div>
@@ -290,7 +294,7 @@ export default function RemittancesPage() {
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div>
               <label className="text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-1 block">
-                From Date
+                {t("filters.fromDate")}
               </label>
               <input
                 type="date"
@@ -301,7 +305,7 @@ export default function RemittancesPage() {
             </div>
             <div>
               <label className="text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-1 block">
-                To Date
+                {t("filters.toDate")}
               </label>
               <input
                 type="date"
@@ -312,7 +316,7 @@ export default function RemittancesPage() {
             </div>
             <div>
               <label className="text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-1 block">
-                Min Amount
+                {t("filters.minAmount")}
               </label>
               <input
                 type="number"
@@ -324,7 +328,7 @@ export default function RemittancesPage() {
             </div>
             <div>
               <label className="text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-1 block">
-                Max Amount
+                {t("filters.maxAmount")}
               </label>
               <input
                 type="number"
@@ -339,7 +343,7 @@ export default function RemittancesPage() {
       </Card>
 
       <ErrorBoundary scope="remittances table" variant="section">
-        <section aria-label="Remittance history">
+        <section aria-label={t("tableAriaLabel")}>
           {isLoading ? (
             <div className="flex justify-center py-20">
               <Spinner type="spin" size={32} />
@@ -347,7 +351,7 @@ export default function RemittancesPage() {
           ) : isError ? (
             <div className="rounded-xl border border-red-200 bg-red-50 p-8 text-center dark:border-red-900/50 dark:bg-red-950/20">
               <p className="text-sm font-medium text-red-700 dark:text-red-400">
-                Failed to load remittances. Please try again.
+                {t("errorLoading")}
               </p>
             </div>
           ) : remittances.length === 0 ? (
@@ -355,18 +359,16 @@ export default function RemittancesPage() {
               icon={SendHorizontal}
               title={
                 filtersAreActive || statusFilter !== "all"
-                  ? "No remittances match your filters"
-                  : "No remittances yet"
+                  ? t("empty.filteredTitle")
+                  : t("empty.defaultTitle")
               }
               description={
                 filtersAreActive || statusFilter !== "all"
-                  ? "Nothing matches the current search, date or amount range. Try widening or clearing the filters."
-                  : "Your cross-border transfers will appear here once you send your first remittance."
+                  ? t("empty.filteredDescription")
+                  : t("empty.defaultDescription")
               }
               actionLabel={
-                filtersAreActive || statusFilter !== "all"
-                  ? undefined
-                  : "Send your first remittance"
+                filtersAreActive || statusFilter !== "all" ? undefined : t("empty.sendFirst")
               }
               actionHref={
                 filtersAreActive || statusFilter !== "all"
@@ -379,19 +381,19 @@ export default function RemittancesPage() {
             <div className="rounded-xl border border-zinc-200 bg-white overflow-hidden dark:border-zinc-800 dark:bg-zinc-950">
               <div className="grid grid-cols-12 gap-4 border-b border-zinc-100 bg-zinc-50 px-6 py-3 dark:border-zinc-800 dark:bg-zinc-900/50">
                 <span className="col-span-4 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                  Recipient
+                  {t("columns.recipient")}
                 </span>
                 <span className="col-span-2 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                  Amount
+                  {t("columns.amount")}
                 </span>
                 <span className="col-span-2 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                  Currency
+                  {t("columns.currency")}
                 </span>
                 <span className="col-span-2 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                  Date
+                  {t("columns.date")}
                 </span>
                 <span className="col-span-2 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                  Status
+                  {t("columns.status")}
                 </span>
               </div>
 
@@ -434,7 +436,7 @@ export default function RemittancesPage() {
                           className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${config.className}`}
                         >
                           <Icon className="h-3 w-3" />
-                          {config.label}
+                          {t(`statuses.${config.labelKey}`)}
                         </span>
                       </div>
                     </div>
@@ -476,7 +478,7 @@ export default function RemittancesPage() {
               setPage(page + 1);
             }
           }}
-          summary={`Showing ${remittances.length} remittances on page ${page}`}
+          summary={t("paginationSummary", { count: remittances.length, page })}
         />
       )}
     </main>
