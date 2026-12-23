@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Card, CardHeader, CardTitle, CardContent } from "../ui/Card";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
@@ -42,6 +42,15 @@ export function LoanRepaymentForm({
   const txPreview = useTransactionPreview();
   const address = useWalletStore(selectWalletAddress);
   const locale = useLocale();
+  const streakTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (streakTimerRef.current !== null) {
+        clearTimeout(streakTimerRef.current);
+      }
+    };
+  }, []);
 
   const repayment = useRepaymentOperation({
     onSuccess: () => {
@@ -54,7 +63,11 @@ export function LoanRepaymentForm({
         isPastDue === false ||
         (dueDate ? new Date().getTime() <= new Date(dueDate).getTime() : isPastDue !== true);
       if (isOnTime) {
-        setTimeout(() => {
+        if (streakTimerRef.current !== null) {
+          clearTimeout(streakTimerRef.current);
+        }
+        streakTimerRef.current = setTimeout(() => {
+          streakTimerRef.current = null;
           const gamification = useGamificationStore.getState();
           gamification.addXP(100, "On-time repayment streak");
           // streak_master requires a 10-payment streak: advance its progress by

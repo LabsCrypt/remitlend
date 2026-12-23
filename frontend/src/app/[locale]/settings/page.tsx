@@ -3,21 +3,11 @@
 import { useEffect, useState, useTransition, type KeyboardEvent, type ChangeEvent } from "react";
 import { useLocale } from "next-intl";
 import { usePathname, useRouter } from "next/navigation";
-import {
-  User,
-  Wallet,
-  Bell,
-  Shield,
-  Monitor,
-  Crown,
-  LogOut,
-  Key,
-  CheckCheck,
-  Copy,
-} from "lucide-react";
+import { User, Wallet, Bell, Shield, Monitor, Crown, LogOut, Key } from "lucide-react";
 import { Card, CardHeader, CardTitle, CardContent } from "../../components/ui/Card";
 import { Button } from "../../components/ui/Button";
 import { Input } from "../../components/ui/Input";
+import { CopyButton } from "../../components/ui/CopyButton";
 import { useLogout } from "../../hooks/useLogout";
 import { GamificationSettings } from "../../components/gamification/GamificationSettings";
 import { useThemeStore } from "../../stores/useThemeStore";
@@ -29,7 +19,6 @@ import {
 import { useUserStore, selectUser } from "../../stores/useUserStore";
 import { logoutUser } from "../../lib/session";
 import { useNotificationPreferences, useUpdateNotificationPreferences } from "../../hooks/useApi";
-import { COPY_FEEDBACK_RESET_MS } from "../../components/ui";
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 interface NotificationPrefs {
@@ -63,30 +52,6 @@ function settingsTabId(id: SectionId) {
 
 function settingsPanelId(id: SectionId) {
   return `settings-panel-${id}`;
-}
-
-// ─── Copy-to-clipboard helper ─────────────────────────────────────────────────
-
-function CopyButton({ value }: { value: string }) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = () => {
-    navigator.clipboard.writeText(value).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), COPY_FEEDBACK_RESET_MS);
-    });
-  };
-
-  return (
-    <button
-      onClick={handleCopy}
-      className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 dark:hover:text-zinc-200 dark:hover:bg-zinc-800 transition-colors"
-      title="Copy to clipboard"
-      aria-label={copied ? "Copied to clipboard" : "Copy to clipboard"}
-    >
-      {copied ? <CheckCheck className="h-4 w-4 text-green-500" /> : <Copy className="h-4 w-4" />}
-    </button>
-  );
 }
 
 // ─── Toggle switch ─────────────────────────────────────────────────────────────
