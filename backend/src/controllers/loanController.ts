@@ -4,6 +4,7 @@ import { query, withTransaction } from '../db/connection.js';
 import { withStellarAndDbTransaction } from '../db/transaction.js';
 import { AppError } from '../errors/AppError.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
+import { parseAndValidateSignedEnvelope } from '../utils/stellarEnvelope.js';
 import { getLoanConfig } from '../config/loanConfig.js';
 import { ErrorCode } from '../errors/errorCodes.js';
 import { sorobanService } from '../services/sorobanService.js';
@@ -1342,6 +1343,14 @@ export const submitTransaction = asyncHandler(async (req: Request, res: Response
   if (!signedTxXdr) {
     throw AppError.badRequest('signedTxXdr is required', ErrorCode.MISSING_FIELD, 'signedTxXdr');
   }
+
+  // Reject malformed, unsigned, or foreign-source envelopes with a 400 before
+  // any DB write or Soroban submission.
+  const expectedSource = req.user?.publicKey;
+  parseAndValidateSignedEnvelope(
+    signedTxXdr,
+    expectedSource !== undefined ? { expectedSource } : {},
+  );
 
   // Use transaction wrapper for consistency with multi-step operations
   const result = await withStellarAndDbTransaction(

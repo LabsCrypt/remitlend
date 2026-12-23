@@ -3,6 +3,7 @@ import { query } from '../db/connection.js';
 import { withStellarAndDbTransaction } from '../db/transaction.js';
 import { AppError } from '../errors/AppError.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
+import { parseAndValidateSignedEnvelope } from '../utils/stellarEnvelope.js';
 import { sorobanService } from '../services/sorobanService.js';
 import { cacheService } from '../services/cacheService.js';
 import {
@@ -349,6 +350,14 @@ export const submitPoolTransaction = asyncHandler(async (req: Request, res: Resp
   if (!signedTxXdr) {
     throw AppError.badRequest('signedTxXdr is required');
   }
+
+  // Reject malformed, unsigned, or foreign-source envelopes with a 400 before
+  // any DB write or Soroban submission.
+  const expectedSource = req.user?.publicKey;
+  parseAndValidateSignedEnvelope(
+    signedTxXdr,
+    expectedSource !== undefined ? { expectedSource } : {},
+  );
 
   // Use transaction wrapper for consistency with multi-step operations
   const result = await withStellarAndDbTransaction(

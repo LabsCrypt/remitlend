@@ -1,6 +1,5 @@
-import { query } from '../db/connection.js';
+import { query, withAdvisoryLock, withTransaction } from '../db/connection.js';
 import logger from '../utils/logger.js';
-import { withAdvisoryLock } from '../db/connection.js';
 import { escapeHtml } from '../utils/escapeHtml.js';
 import type { Response } from 'express';
 import { encryptPiiValue, readPiiValue, type UserProfilePiiRow } from './userProfilePii.js';
@@ -243,51 +242,55 @@ class NotificationService {
     // ciphertext and the legacy plaintext column is cleared (#1828).
     const phone = payload.phone ? await encryptPiiValue(payload.phone) : null;
 
-    const result = await query(
-      `INSERT INTO user_profiles (public_key, email_enabled, sms_enabled, phone,
-                                  phone_ciphertext, phone_gcm_nonce, phone_dek_wrapped, phone_dek_kek_id)
-       VALUES ($1, $2, $3, NULL, $4, $5, $6, $7)
-       ON CONFLICT (public_key) DO UPDATE
-       SET email_enabled = EXCLUDED.email_enabled,
-           sms_enabled = EXCLUDED.sms_enabled,
-           phone = NULL,
-           phone_ciphertext = EXCLUDED.phone_ciphertext,
-           phone_gcm_nonce = EXCLUDED.phone_gcm_nonce,
-           phone_dek_wrapped = EXCLUDED.phone_dek_wrapped,
-           phone_dek_kek_id = EXCLUDED.phone_dek_kek_id,
-           updated_at = current_timestamp
-       RETURNING email_enabled, sms_enabled, phone,
-                 phone_ciphertext, phone_gcm_nonce, phone_dek_wrapped, phone_dek_kek_id`,
-      [
-        userId,
-        payload.emailEnabled,
-        payload.smsEnabled,
-        phone?.ciphertext ?? null,
-        phone?.gcm_nonce ?? null,
-        phone?.dek_wrapped ?? null,
-        phone?.dek_kek_id ?? null,
-      ],
-    );
-
-    const row = result.rows[0] ?? {
-      email_enabled: payload.emailEnabled,
-      sms_enabled: payload.smsEnabled,
-      phone: null,
-      phone_ciphertext: phone?.ciphertext ?? null,
-      phone_gcm_nonce: phone?.gcm_nonce ?? null,
-      phone_dek_wrapped: phone?.dek_wrapped ?? null,
-      phone_dek_kek_id: phone?.dek_kek_id ?? null,
-    };
-
     const perTypeOverrides = payload.perTypeOverrides ?? {};
 
-    // Upsert per-type overrides into user_notification_preferences
-    await query(
-      `INSERT INTO user_notification_preferences (user_id, per_type_overrides)
-       VALUES ($1, $2)
-       ON CONFLICT (user_id) DO UPDATE SET per_type_overrides = $2`,
-      [userId, JSON.stringify(perTypeOverrides)],
-    );
+    const row = await withTransaction(async (client) => {
+      const result = await client.query(
+        `INSERT INTO user_profiles (public_key, email_enabled, sms_enabled, phone,
+                                    phone_ciphertext, phone_gcm_nonce, phone_dek_wrapped, phone_dek_kek_id)
+         VALUES ($1, $2, $3, NULL, $4, $5, $6, $7)
+         ON CONFLICT (public_key) DO UPDATE
+         SET email_enabled = EXCLUDED.email_enabled,
+             sms_enabled = EXCLUDED.sms_enabled,
+             phone = NULL,
+             phone_ciphertext = EXCLUDED.phone_ciphertext,
+             phone_gcm_nonce = EXCLUDED.phone_gcm_nonce,
+             phone_dek_wrapped = EXCLUDED.phone_dek_wrapped,
+             phone_dek_kek_id = EXCLUDED.phone_dek_kek_id,
+             updated_at = current_timestamp
+         RETURNING email_enabled, sms_enabled, phone,
+                   phone_ciphertext, phone_gcm_nonce, phone_dek_wrapped, phone_dek_kek_id`,
+        [
+          userId,
+          payload.emailEnabled,
+          payload.smsEnabled,
+          phone?.ciphertext ?? null,
+          phone?.gcm_nonce ?? null,
+          phone?.dek_wrapped ?? null,
+          phone?.dek_kek_id ?? null,
+        ],
+      );
+
+      // Upsert per-type overrides into user_notification_preferences
+      await client.query(
+        `INSERT INTO user_notification_preferences (user_id, per_type_overrides)
+         VALUES ($1, $2)
+         ON CONFLICT (user_id) DO UPDATE SET per_type_overrides = $2`,
+        [userId, JSON.stringify(perTypeOverrides)],
+      );
+
+      return (
+        result.rows[0] ?? {
+          email_enabled: payload.emailEnabled,
+          sms_enabled: payload.smsEnabled,
+          phone: null,
+          phone_ciphertext: phone?.ciphertext ?? null,
+          phone_gcm_nonce: phone?.gcm_nonce ?? null,
+          phone_dek_wrapped: phone?.dek_wrapped ?? null,
+          phone_dek_kek_id: phone?.dek_kek_id ?? null,
+        }
+      );
+    });
 
     return {
       emailEnabled: Boolean(row.email_enabled),
@@ -570,10 +573,19 @@ class NotificationService {
     const webhookUrl = process.env.ADMIN_WEBHOOK_URL;
     if (webhookUrl) {
       try {
-        await fetch(webhookUrl, {
+        const parsedWebhookUrl = new URL(webhookUrl);
+        if (parsedWebhookUrl.protocol !== 'http:' && parsedWebhookUrl.protocol !== 'https:') {
+          logger.withContext().warn('[Admin] ADMIN_WEBHOOK_URL must use http or https', {
+            webhookUrl: maskWebhookUrl(webhookUrl),
+          });
+          return;
+        }
+
+        await fetch(parsedWebhookUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text: `[RemitLend] ${title}: ${message}` }),
+          signal: AbortSignal.timeout(5000),
         });
       } catch (err) {
         logger.withContext().error('[Admin] Webhook POST failed', {
