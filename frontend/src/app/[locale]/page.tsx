@@ -282,7 +282,7 @@ export default function Home() {
           <p className="text-zinc-500 dark:text-zinc-400">{t("disconnected.subheading")}</p>
         </header>
 
-        <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 opacity-50 grayscale-[0.5]">
+        <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {(
             [
               t("stats.netWorth"),
@@ -295,8 +295,8 @@ export default function Home() {
               key={i}
               className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-950"
             >
-              <p className="text-sm font-medium text-zinc-500 dark:text-zinc-400">{label}</p>
-              <h3 className="text-2xl font-bold text-zinc-300 dark:text-zinc-700">$0.00</h3>
+              <p className="text-sm font-medium text-zinc-600 dark:text-zinc-400">{label}</p>
+              <h3 className="text-2xl font-bold text-zinc-500 dark:text-zinc-500">$0.00</h3>
             </div>
           ))}
         </section>

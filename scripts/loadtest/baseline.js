@@ -14,7 +14,7 @@ import { check, sleep } from 'k6';
 //   LOADTEST_LENDER_JWT Optional. JWT of a lender/admin wallet; when set,
 //                       GET /pool/stats is exercised too (needs read:pool).
 
-const BASE_URL = __ENV.TARGET_URL || 'http://localhost:3000';
+const BASE_URL = __ENV.TARGET_URL || 'http://localhost:3001';
 const BORROWER_JWT = __ENV.LOADTEST_JWT;
 const WALLET = __ENV.LOADTEST_WALLET;
 const LENDER_JWT = __ENV.LOADTEST_LENDER_JWT;

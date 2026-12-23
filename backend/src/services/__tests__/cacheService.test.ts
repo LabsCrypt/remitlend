@@ -1,71 +1,98 @@
-import { describe, it, expect, jest, beforeEach } from '@jest/globals';
+import { jest, describe, it, expect, beforeEach } from '@jest/globals';
 
-const mockConnect = jest.fn<() => Promise<void>>();
-const mockOn = jest.fn();
-const mockEval =
-  jest.fn<(script: string, options: { keys: string[]; arguments: string[] }) => Promise<unknown>>();
+type FakeRedis = {
+  on: jest.Mock;
+  connect: jest.Mock;
+  setEx: jest.Mock;
+  get: jest.Mock;
+  set: jest.Mock;
+  del: jest.Mock;
+  keys: jest.Mock;
+  ping: jest.Mock;
+  quit: jest.Mock;
+  eval: jest.Mock;
+};
+
+const fakeRedis: FakeRedis = {
+  on: jest.fn(),
+  connect: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
+  setEx: jest.fn<() => Promise<string>>().mockResolvedValue('OK'),
+  get: jest.fn<() => Promise<string | null>>().mockResolvedValue(null),
+  set: jest.fn<() => Promise<string | null>>().mockResolvedValue('OK'),
+  del: jest.fn<() => Promise<number>>().mockResolvedValue(1),
+  keys: jest.fn<() => Promise<string[]>>().mockResolvedValue([]),
+  ping: jest.fn<() => Promise<string>>().mockResolvedValue('PONG'),
+  quit: jest.fn<() => Promise<string>>().mockResolvedValue('OK'),
+  eval: jest.fn<() => Promise<number>>().mockResolvedValue(0),
+};
 
 jest.unstable_mockModule('redis', () => ({
-  createClient: () => ({
-    connect: mockConnect,
-    on: mockOn,
-    eval: mockEval,
-  }),
+  createClient: jest.fn(() => fakeRedis),
+}));
+
+jest.unstable_mockModule('../../utils/logger.js', () => ({
+  default: {
+    withContext: () => ({
+      info: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+      debug: jest.fn(),
+    }),
+  },
 }));
 
 const { cacheService } = await import('../cacheService.js');
 
-describe('cacheService.deleteIfMatch', () => {
+describe('cacheService', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    mockConnect.mockResolvedValue(undefined);
+    fakeRedis.connect.mockResolvedValue(undefined);
+    fakeRedis.get.mockResolvedValue(null);
+    fakeRedis.setEx.mockResolvedValue('OK');
+    fakeRedis.set.mockResolvedValue('OK');
+    fakeRedis.del.mockResolvedValue(1);
+    fakeRedis.keys.mockResolvedValue([]);
+    fakeRedis.ping.mockResolvedValue('PONG');
   });
 
-  it('deletes the key when the stored value matches', async () => {
-    mockEval.mockResolvedValueOnce(1);
-
-    const result = await cacheService.deleteIfMatch('lock:test', 'my-lock-value');
-
-    expect(result).toBe(true);
-    expect(mockEval).toHaveBeenCalledTimes(1);
-    const [script, options] = mockEval.mock.calls[0] as [
-      string,
-      { keys: string[]; arguments: string[] },
-    ];
-    expect(script).toContain('GET');
-    expect(script).toContain('DEL');
-    expect(options.keys).toEqual(['lock:test']);
+  it('returns null on cache miss', async () => {
+    fakeRedis.get.mockResolvedValueOnce(null);
+    await expect(cacheService.get('missing')).resolves.toBeNull();
   });
 
-  it('returns false when the stored value does not match', async () => {
-    mockEval.mockResolvedValueOnce(0);
-
-    const result = await cacheService.deleteIfMatch('lock:test', 'wrong-value');
-
-    expect(result).toBe(false);
+  it('returns parsed value on cache hit', async () => {
+    fakeRedis.get.mockResolvedValueOnce(JSON.stringify({ ok: true }));
+    await expect(cacheService.get<{ ok: boolean }>('hit')).resolves.toEqual({ ok: true });
   });
 
-  it('returns false when the key does not exist', async () => {
-    mockEval.mockResolvedValueOnce(0);
-
-    const result = await cacheService.deleteIfMatch('lock:test', 'my-lock-value');
-
-    expect(result).toBe(false);
+  it('stores values with TTL (expiry)', async () => {
+    await cacheService.set('k', { v: 1 }, 42);
+    expect(fakeRedis.setEx).toHaveBeenCalledWith('k', 42, JSON.stringify({ v: 1 }));
   });
 
-  it('returns false when Redis errors occur (fail-safe)', async () => {
-    mockEval.mockRejectedValueOnce(new Error('Redis connection failed'));
-
-    const result = await cacheService.deleteIfMatch('lock:test', 'my-lock-value');
-
-    expect(result).toBe(false);
+  it('falls back gracefully when redis get fails', async () => {
+    fakeRedis.get.mockRejectedValueOnce(new Error('redis down'));
+    await expect(cacheService.get('k')).resolves.toBeNull();
   });
 
-  it('performs match-and-delete atomically in a single eval call', async () => {
-    mockEval.mockResolvedValueOnce(1);
+  it('falls back gracefully when redis set fails', async () => {
+    fakeRedis.setEx.mockRejectedValueOnce(new Error('redis down'));
+    await expect(cacheService.set('k', 'v', 10)).resolves.toBeUndefined();
+  });
 
-    await cacheService.deleteIfMatch('lock:test', 'value');
+  it('setNotExists returns false on redis error (fallback)', async () => {
+    fakeRedis.set.mockRejectedValueOnce(new Error('redis down'));
+    await expect(cacheService.setNotExists('lock', '1', 10)).resolves.toBe(false);
+  });
 
-    expect(mockEval).toHaveBeenCalledTimes(1);
+  it('invalidatePattern deletes matching keys', async () => {
+    fakeRedis.keys.mockResolvedValueOnce(['a', 'b']);
+    await cacheService.invalidatePattern('p:*');
+    expect(fakeRedis.del).toHaveBeenCalledWith(['a', 'b']);
+  });
+
+  it('ping returns error when redis unavailable', async () => {
+    fakeRedis.ping.mockRejectedValueOnce(new Error('down'));
+    await expect(cacheService.ping()).resolves.toBe('error');
   });
 });

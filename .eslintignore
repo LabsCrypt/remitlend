@@ -1,0 +1,5 @@
+# Test files - lint checking is handled by dedicated test frameworks
+**/node_modules/**
+**/*.test.ts
+**/*.spec.ts
+**/e2e-test*

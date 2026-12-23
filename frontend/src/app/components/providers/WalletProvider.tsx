@@ -244,9 +244,8 @@ export function WalletProvider({ children }: WalletProviderProps) {
     options?: { networkPassphrase?: string },
   ): Promise<string> {
     const api = (await loadFreighterApi()) as unknown as ExtendedFreighterApi;
-    const networkName = useWalletStore.getState().network?.name ?? "TESTNET";
     const networkPassphrase =
-      options?.networkPassphrase ?? NETWORK_PASSPHRASES[networkName] ?? NETWORK_PASSPHRASES.TESTNET;
+      options?.networkPassphrase ?? getNetworkPassphrase(useWalletStore.getState().network?.name);
 
     const result = await api.signTransaction(unsignedTxXdr, {
       networkPassphrase,
@@ -303,8 +302,12 @@ export function WalletProvider({ children }: WalletProviderProps) {
   useEffect(() => {
     let unwatchAddress: (() => void) | undefined;
     let unwatchNetwork: (() => void) | undefined;
+    let cancelled = false;
 
     void loadFreighterApi().then((apiRaw) => {
+      // Already cleaned up (unmount or address change): registering now would leak.
+      if (cancelled) return;
+
       const api = apiRaw as unknown as ExtendedFreighterApi;
 
       if (typeof api.watchAddress === "function") {
@@ -325,6 +328,7 @@ export function WalletProvider({ children }: WalletProviderProps) {
     });
 
     return () => {
+      cancelled = true;
       if (unwatchAddress) unwatchAddress();
       if (unwatchNetwork) unwatchNetwork();
     };

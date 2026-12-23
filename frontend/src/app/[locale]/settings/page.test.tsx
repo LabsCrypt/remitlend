@@ -10,10 +10,13 @@ jest.mock("../../hooks/useLogout", () => ({
   useLogout: () => ({ logout: jest.fn() }),
 }));
 
+const mockUpdateUser = jest.fn();
+
 jest.mock("../../stores/useUserStore", () => ({
   useUserStore: jest.fn((selector) =>
     selector({
       user: { id: "user1", email: "test@example.com" },
+      updateUser: mockUpdateUser,
     }),
   ),
   selectUser: (state: { user: { id: string; email: string } }) => state.user,
@@ -78,5 +81,26 @@ describe("SettingsPage section navigation", () => {
     const panel = screen.getByRole("tabpanel");
     expect(panel).toHaveAttribute("id", panelId);
     expect(panel).toHaveAttribute("aria-labelledby", "settings-tab-profile");
+  });
+
+  it("persists profile changes via useUserStore.updateUser when saving", async () => {
+    const user = userEvent.setup();
+    render(<SettingsPage />);
+
+    const nameInput = screen.getByLabelText(/Display Name/i);
+    const emailInput = screen.getByLabelText(/Email/i);
+
+    await user.clear(nameInput);
+    await user.type(nameInput, "Alice");
+    await user.clear(emailInput);
+    await user.type(emailInput, "alice@example.com");
+
+    await user.click(screen.getByRole("button", { name: "Save Profile" }));
+
+    expect(mockUpdateUser).toHaveBeenCalledWith({
+      id: "Alice",
+      email: "alice@example.com",
+    });
+    expect(screen.getByRole("button", { name: "Saved!" })).toBeInTheDocument();
   });
 });
