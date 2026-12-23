@@ -197,7 +197,7 @@ describe('loan dispute resolution integration flow', () => {
           [
             'Default was valid after ledger review.',
             'Collateral ratio stayed below threshold.',
-            String(DISPUTE_ID),
+            DISPUTE_ID,
           ],
         ],
         [
@@ -286,7 +286,7 @@ describe('loan dispute resolution integration flow', () => {
           [
             'Default reversed after repayment verification.',
             'Loan events were replayed successfully.',
-            String(DISPUTE_ID),
+            DISPUTE_ID,
           ],
         ],
         [
