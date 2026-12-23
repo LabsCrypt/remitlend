@@ -1,9 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useId, useRef, useState } from "react";
 import { Clock3, X } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useMyTransactions } from "../../hooks/useApi";
+import { useModalFocusTrap } from "../../hooks/useModalFocusTrap";
 import { useUserStore } from "../../stores/useUserStore";
 import { TxHashLink } from "../ui/TxHashLink";
 
@@ -18,11 +19,23 @@ export function RecentTransactionsDrawer() {
   const t = useTranslations("RecentTransactions");
   const [open, setOpen] = useState(false);
   const authToken = useUserStore((state) => state.authToken);
+  const drawerRef = useRef<HTMLElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const titleId = useId();
   const { data, isLoading, isError } = useMyTransactions({
     limit: 20,
     enabled: open && Boolean(authToken),
   });
   const transactions = data?.items ?? [];
+
+  const handleClose = useCallback(() => setOpen(false), []);
+
+  useModalFocusTrap({
+    isOpen: open,
+    onClose: handleClose,
+    containerRef: drawerRef,
+    initialFocusRef: closeButtonRef,
+  });
 
   return (
     <>
@@ -36,24 +49,36 @@ export function RecentTransactionsDrawer() {
       </button>
 
       {open && (
-        <div className="fixed inset-0 z-50" role="dialog" aria-modal="true">
+        <div
+          className="fixed inset-0 z-50"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={titleId}
+        >
           <button
             type="button"
             aria-label={t("close")}
             className="absolute inset-0 bg-black/40"
-            onClick={() => setOpen(false)}
+            onClick={handleClose}
           />
-          <aside className="absolute right-0 top-0 flex h-full w-full max-w-md flex-col border-l border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-950">
+          <aside
+            ref={drawerRef}
+            className="absolute right-0 top-0 flex h-full w-full max-w-md flex-col border-l border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-950"
+          >
             <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-4 dark:border-zinc-800">
               <div>
-                <h2 className="text-base font-semibold text-zinc-950 dark:text-zinc-50">
+                <h2
+                  id={titleId}
+                  className="text-base font-semibold text-zinc-950 dark:text-zinc-50"
+                >
                   {t("title")}
                 </h2>
                 <p className="text-sm text-zinc-500 dark:text-zinc-400">{t("description")}</p>
               </div>
               <button
+                ref={closeButtonRef}
                 type="button"
-                onClick={() => setOpen(false)}
+                onClick={handleClose}
                 aria-label={t("close")}
                 className="rounded-lg p-2 text-zinc-500 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-900"
               >
@@ -62,7 +87,11 @@ export function RecentTransactionsDrawer() {
             </div>
 
             <div className="flex-1 overflow-y-auto p-5">
-              {isLoading ? (
+              {!authToken ? (
+                <p className="rounded-2xl border border-dashed border-zinc-300 p-6 text-center text-sm text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">
+                  {t("signIn")}
+                </p>
+              ) : isLoading ? (
                 <p className="text-sm text-zinc-500 dark:text-zinc-400">{t("loading")}</p>
               ) : isError ? (
                 <p className="text-sm text-red-600 dark:text-red-400">{t("error")}</p>

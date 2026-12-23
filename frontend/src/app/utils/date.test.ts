@@ -10,4 +10,12 @@ describe("formatDate", () => {
   ])("formats dates for %s", (locale, expected) => {
     expect(formatDate(iso, locale)).toBe(expected);
   });
+
+  it("returns a fallback for an empty date string", () => {
+    expect(formatDate("", "en-US")).toBe("—");
+  });
+
+  it("returns a fallback for an invalid date string", () => {
+    expect(formatDate("not-a-date", "en-US")).toBe("—");
+  });
 });

@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useId, useState } from "react";
+import { Modal } from "../ui/Modal";
 
 interface Props {
   open: boolean;
@@ -22,13 +23,24 @@ export default function CollateralActionModal({
   const [amount, setAmount] = useState("");
   const [error, setError] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const inputId = useId();
+
+  useEffect(() => {
+    setAmount("");
+    setError("");
+  }, [open]);
 
   const numAmount = Number(amount);
   const isValidAmount = amount !== "" && numAmount > 0 && isFinite(numAmount);
   const exceedsBalance = balance !== undefined && numAmount > balance;
   const isDisabled = isSubmitting || loading || exceedsBalance || !isValidAmount;
 
-  if (!open) return null;
+  const closeModal = () => {
+    if (isSubmitting || loading) {
+      return;
+    }
+    onClose();
+  };
 
   const handleSubmit = async () => {
     setError("");
@@ -45,51 +57,58 @@ export default function CollateralActionModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-      <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
-        <h2 className="text-xl font-semibold">{title}</h2>
+    <Modal isOpen={open} onClose={closeModal} title={title} size="md">
+      <div className="mt-4">
+        <label
+          htmlFor={inputId}
+          className="mb-1 block text-sm font-medium text-gray-700 dark:text-zinc-300"
+        >
+          Amount
+        </label>
+        <input
+          id={inputId}
+          type="number"
+          value={amount}
+          onChange={(e) => setAmount(e.target.value)}
+          placeholder="0.00"
+          className="w-full rounded-lg border border-gray-200 bg-white p-3 text-gray-900 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
+          disabled={isSubmitting}
+        />
 
-        <div className="mt-4">
-          <input
-            type="number"
-            value={amount}
-            onChange={(e) => setAmount(e.target.value)}
-            placeholder="0.00"
-            className="w-full rounded-lg border p-3"
-            disabled={isSubmitting}
-          />
+        {balance !== undefined && (
+          <p className="mt-2 text-sm text-gray-500 dark:text-zinc-400">Wallet balance: {balance}</p>
+        )}
 
-          {balance !== undefined && (
-            <p className="mt-2 text-sm text-gray-500">Wallet balance: {balance}</p>
-          )}
+        {exceedsBalance && (
+          <p className="mt-2 text-sm text-red-500 dark:text-red-400">
+            Amount exceeds wallet balance
+          </p>
+        )}
 
-          {exceedsBalance && (
-            <p className="mt-2 text-sm text-red-500">Amount exceeds wallet balance</p>
-          )}
-
-          {error && (
-            <p className="mt-2 text-sm text-red-500">{error}</p>
-          )}
-        </div>
-
-        <div className="mt-6 flex justify-end gap-3">
-          <button
-            onClick={onClose}
-            className="rounded-lg border px-4 py-2"
-            disabled={isSubmitting}
-          >
-            Cancel
-          </button>
-
-          <button
-            disabled={isDisabled}
-            onClick={handleSubmit}
-            className="rounded-lg bg-black px-4 py-2 text-white disabled:opacity-50"
-          >
-            {isSubmitting ? "Processing..." : "Confirm"}
-          </button>
-        </div>
+        {error && (
+          <p className="mt-2 text-sm text-red-500 dark:text-red-400" role="alert">
+            {error}
+          </p>
+        )}
       </div>
-    </div>
+
+      <div className="mt-6 flex justify-end gap-3">
+        <button
+          onClick={closeModal}
+          className="rounded-lg border px-4 py-2 text-gray-900 dark:border-zinc-700 dark:text-zinc-100"
+          disabled={isSubmitting || loading}
+        >
+          Cancel
+        </button>
+
+        <button
+          disabled={isDisabled}
+          onClick={handleSubmit}
+          className="rounded-lg bg-black px-4 py-2 text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950"
+        >
+          {isSubmitting ? "Processing..." : "Confirm"}
+        </button>
+      </div>
+    </Modal>
   );
 }

@@ -80,7 +80,7 @@ export default function ActivityPage() {
                     : "Loan Request",
       description: `Loan #${loan.id} — ${loan.currency}`,
       amount: `${loan.status === "repaid" ? "+" : "-"}${formatCurrency(loan.amount)}`,
-      timestamp: new Date(loan.createdAt).toISOString(),
+      timestamp: toIsoTimestamp(loan.createdAt),
       status: loan.status,
       txHash: undefined,
     }));
@@ -93,7 +93,7 @@ export default function ActivityPage() {
         6,
       )}...${remittance.recipientAddress.slice(-4)}`,
       amount: `-${formatCurrency(remittance.amount)}`,
-      timestamp: new Date(remittance.createdAt).toISOString(),
+      timestamp: toIsoTimestamp(remittance.createdAt),
       status: remittance.status,
       txHash: undefined,
     }));
@@ -108,9 +108,7 @@ export default function ActivityPage() {
     }
 
     // Sort by timestamp descending
-    return combined.sort(
-      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(),
-    );
+    return combined.sort((a, b) => toTimestampMs(b.timestamp) - toTimestampMs(a.timestamp));
   }, [loans, remittances, filterType]);
 
   const totalPages = Math.ceil(allActivity.length / ITEMS_PER_PAGE);
@@ -364,6 +362,19 @@ export default function ActivityPage() {
       )}
     </main>
   );
+}
+
+function toIsoTimestamp(value: string | undefined): string {
+  const date = new Date(value ?? "");
+  if (!Number.isFinite(date.getTime())) {
+    return "";
+  }
+  return date.toISOString();
+}
+
+function toTimestampMs(timestamp: string): number {
+  const time = new Date(timestamp).getTime();
+  return Number.isFinite(time) ? time : 0;
 }
 
 function getStatusTone(status: string): "success" | "warning" | "danger" | "info" | "neutral" {
