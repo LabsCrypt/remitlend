@@ -57,6 +57,10 @@ export function useSSE<T = unknown>({
   onFallbackPollRef.current = onFallbackPoll;
 
   useEffect(() => {
+    // A new url/token gets a fresh retry budget and backoff.
+    reconnectAttempts.current = 0;
+    retryDelay.current = 1_000;
+
     if (!url) {
       setStatus("disconnected");
       return;
@@ -91,6 +95,16 @@ export function useSSE<T = unknown>({
       pollingRetryRef.current = setInterval(() => {
         connect();
       }, sseRecoveryProbeInterval);
+    };
+
+    // Once retries are exhausted, fall back to polling if the caller supports
+    // it; otherwise report "disconnected" instead of staying "connecting".
+    const handleRetriesExhausted = () => {
+      if (onFallbackPollRef.current) {
+        startPolling();
+      } else {
+        setStatus("disconnected");
+      }
     };
 
     async function connect() {
@@ -172,7 +186,7 @@ export function useSSE<T = unknown>({
         reconnectAttempts.current += 1;
 
         if (reconnectAttempts.current >= maxReconnectAttempts) {
-          startPolling();
+          handleRetriesExhausted();
           return;
         }
 
@@ -190,7 +204,7 @@ export function useSSE<T = unknown>({
         onErrorRef.current?.(err instanceof Error ? err : new Error(String(err)));
 
         if (reconnectAttempts.current >= maxReconnectAttempts) {
-          startPolling();
+          handleRetriesExhausted();
           return;
         }
 

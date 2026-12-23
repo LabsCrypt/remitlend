@@ -298,7 +298,7 @@ export function Header({ onMenuClick, className }: HeaderProps) {
             }
             className="block w-full rounded-full border border-zinc-200 bg-zinc-50 py-2 pl-10 pr-3 text-sm placeholder-zinc-500 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-50 dark:placeholder-zinc-500"
           />
-          <span className="pointer-events-none absolute inset-y-0 right-3 hidden items-center text-xs text-zinc-400 xl:flex">
+          <span className="pointer-events-none absolute inset-y-0 right-3 hidden items-center text-xs text-zinc-600 dark:text-zinc-400 xl:flex">
             Ctrl/Cmd + K
           </span>
 

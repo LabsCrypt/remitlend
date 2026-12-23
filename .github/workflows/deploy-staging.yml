@@ -44,8 +44,10 @@ jobs:
           for img in backend frontend; do
             REPO=ghcr.io/${{ env.OWNER_LC }}/remitlend-${img}
             if docker pull ${REPO}:staging-latest; then
-              docker tag ${REPO}:staging-latest ${REPO}:staging-previous || true
-              docker push ${REPO}:staging-previous || true
+              docker tag ${REPO}:staging-latest ${REPO}:staging-previous
+              docker push ${REPO}:staging-previous
+            else
+              echo "No existing ${REPO}:staging-latest image found; skipping backup (likely first deploy)."
             fi
           done
 
@@ -74,9 +76,12 @@ jobs:
 
           build-args: |
             NEXT_PUBLIC_API_URL=${{ vars.NEXT_PUBLIC_API_URL }}
-            NEXT_PUBLIC_RPC_URL=${{ vars.NEXT_PUBLIC_RPC_URL }}
-            NEXT_PUBLIC_NETWORK_PASSPHRASE=${{ vars.NEXT_PUBLIC_NETWORK_PASSPHRASE }}
-            NEXT_PUBLIC_EXPLORER_URL=${{ vars.NEXT_PUBLIC_EXPLORER_URL }}
+            NEXT_PUBLIC_STELLAR_RPC_URL=${{ vars.NEXT_PUBLIC_STELLAR_RPC_URL }}
+            NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE=${{ vars.NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE }}
+            NEXT_PUBLIC_STELLAR_EXPLORER_URL=${{ vars.NEXT_PUBLIC_STELLAR_EXPLORER_URL }}
+            NEXT_PUBLIC_HORIZON_URL=${{ vars.NEXT_PUBLIC_HORIZON_URL }}
+            NEXT_PUBLIC_APP_URL=${{ vars.NEXT_PUBLIC_APP_URL }}
+            NEXT_PUBLIC_SENTRY_DSN=${{ vars.NEXT_PUBLIC_SENTRY_DSN }}
             NEXT_PUBLIC_MANAGER_CONTRACT_ID=${{ vars.NEXT_PUBLIC_MANAGER_CONTRACT_ID }}
             NEXT_PUBLIC_POOL_CONTRACT_ID=${{ vars.NEXT_PUBLIC_POOL_CONTRACT_ID }}
             NEXT_PUBLIC_GOVERNANCE_CONTRACT_ID=${{ vars.NEXT_PUBLIC_GOVERNANCE_CONTRACT_ID }}
@@ -146,6 +151,23 @@ jobs:
           docker pull "${REPO}:staging-${{ github.sha }}"
           docker run -d --name remitlend-smoke -p 3001:3001 \
             -e NODE_ENV=production \
+            -e DATABASE_URL=postgresql://postgres:postgres@localhost:5432/remitlend \
+            -e REDIS_URL=redis://localhost:6379 \
+            -e JWT_SECRET=smoke-test-jwt-secret-key-at-least-32-bytes \
+            -e STELLAR_RPC_URL=https://soroban-testnet.stellar.org \
+            -e "STELLAR_NETWORK_PASSPHRASE=Test SDF Network ; September 2015" \
+            -e LOAN_MANAGER_CONTRACT_ID=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM \
+            -e LENDING_POOL_CONTRACT_ID=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM \
+            -e REMITTANCE_NFT_CONTRACT_ID=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM \
+            -e MULTISIG_GOVERNANCE_CONTRACT_ID=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM \
+            -e POOL_TOKEN_ADDRESS=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM \
+            -e LOAN_MANAGER_ADMIN_SECRET=SAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF \
+            -e INTERNAL_API_KEY=smoke-test-internal-api-key-at-least-32-bytes \
+            -e FRONTEND_URL=http://localhost:3000 \
+            -e SCORE_DELTA_REPAY=10 \
+            -e SCORE_DELTA_DEFAULT=-20 \
+            -e SCORE_DELTA_LATE=-5 \
+            -e PII_KEK_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
             "${REPO}:staging-${{ github.sha }}"
           echo "Waiting for /health to report healthy..."
           ok=""
@@ -255,8 +277,16 @@ jobs:
               exit 1
             fi
 
+            # Record pre-deploy migration count so newly applied migrations can be rolled back if health checks fail
+            PRE_MIGRATION_COUNT=$(docker-compose -f docker-compose.yml -f docker-compose.staging.resolved.yml exec -T db \
+              psql -U postgres -d remitlend -tAc "SELECT COUNT(*) FROM pgmigrations;" 2>/dev/null || echo "0")
+
             # Run migrations (must succeed)
             docker-compose -f docker-compose.yml -f docker-compose.staging.resolved.yml run --rm backend npm run migrate:up
+
+            POST_MIGRATION_COUNT=$(docker-compose -f docker-compose.yml -f docker-compose.staging.resolved.yml exec -T db \
+              psql -U postgres -d remitlend -tAc "SELECT COUNT(*) FROM pgmigrations;" 2>/dev/null || echo "0")
+            APPLIED_MIGRATIONS=$((POST_MIGRATION_COUNT - PRE_MIGRATION_COUNT))
 
             # Start backend and frontend
             docker-compose -f docker-compose.yml -f docker-compose.staging.resolved.yml up -d backend frontend --remove-orphans
@@ -278,6 +308,12 @@ jobs:
             done
 
             echo "Health check failed, attempting rollback using rollback compose"
+            if [ "${APPLIED_MIGRATIONS:-0}" -gt 0 ]; then
+              echo "Rolling back $APPLIED_MIGRATIONS newly applied migration(s)..."
+              for _ in $(seq 1 "$APPLIED_MIGRATIONS"); do
+                docker-compose -f docker-compose.yml -f docker-compose.staging.resolved.yml run --rm backend npm run migrate:down || true
+              done
+            fi
             PREV_BACKEND="ghcr.io/${{ env.OWNER_LC }}/remitlend-backend:staging-previous"
             PREV_FRONTEND="ghcr.io/${{ env.OWNER_LC }}/remitlend-frontend:staging-previous"
             docker pull $PREV_BACKEND || true

@@ -138,6 +138,9 @@ pub enum GovernanceError {
     /// the next expected value), preventing replay of an authorized execution
     /// across the cross-layer ledger (#1375).
     NonceReused = 4024,
+    /// Returned by `expire_upgrade` when the pending upgrade's TTL has not yet
+    /// elapsed.
+    UpgradeNotExpired = 4025,
 }
 
 /// Status of a pending admin transfer proposal.
@@ -173,7 +176,7 @@ pub struct PendingTransfer {
 /// A pending contract upgrade, gated by the same quorum + timelock rules as
 /// admin transfers.
 #[contracttype]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PendingUpgrade {
     pub wasm_hash: BytesN<32>,
     pub signers: Vec<Address>,
@@ -247,6 +250,48 @@ pub struct ProposalExpiredEvent {
     pub expiry_timestamp: u64,
 }
 
+/// Emitted when an upgrade is proposed.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct UpgradeProposedEvent {
+    pub wasm_hash: BytesN<32>,
+    pub signers: Vec<Address>,
+    pub threshold: u32,
+    pub executable_after: u64,
+    pub proposed_by: Address,
+    pub timestamp: u64,
+}
+
+/// Emitted each time a signer approves the pending upgrade.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct UpgradeApprovedEvent {
+    pub wasm_hash: BytesN<32>,
+    pub signer: Address,
+    pub approvals_so_far: u32,
+    pub threshold: u32,
+    pub timestamp: u64,
+}
+
+/// Emitted when a pending upgrade is cancelled.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct UpgradeCancelledEvent {
+    pub wasm_hash: BytesN<32>,
+    pub cancelled_by: Address,
+    pub timestamp: u64,
+}
+
+/// Emitted when a pending upgrade expires due to TTL.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct UpgradeExpiredEvent {
+    pub wasm_hash: BytesN<32>,
+    pub expired_by: Address,
+    pub proposal_timestamp: u64,
+    pub expiry_timestamp: u64,
+}
+
 // ─── Contract ─────────────────────────────────────────────────────────────────
 
 #[contract]
@@ -307,7 +352,8 @@ impl GovernanceContract {
         delay_seconds: u64,
     ) -> Result<(), GovernanceError> {
         Self::bump_instance_ttl(&env);
-        Self::read_admin(&env)?.require_auth();
+        let admin = Self::read_admin(&env)?;
+        admin.require_auth();
 
         if signers.is_empty() {
             return Err(GovernanceError::EmptySignerList);
@@ -334,15 +380,28 @@ impl GovernanceContract {
         }
 
         let now = env.ledger().timestamp();
+        let executable_after = now.saturating_add(delay_seconds);
         let pending = PendingUpgrade {
-            wasm_hash: new_wasm_hash,
-            signers,
+            wasm_hash: new_wasm_hash.clone(),
+            signers: signers.clone(),
             threshold,
-            executable_after: now.saturating_add(delay_seconds),
+            executable_after,
             approvals: Map::new(&env),
             proposed_at: now,
         };
         env.storage().instance().set(&KEY_UPGRADE, &pending);
+
+        env.events().publish(
+            (symbol_short!("GovUpgP"), admin.clone()),
+            UpgradeProposedEvent {
+                wasm_hash: new_wasm_hash,
+                signers,
+                threshold,
+                executable_after,
+                proposed_by: admin,
+                timestamp: now,
+            },
+        );
         Ok(())
     }
 
@@ -356,12 +415,102 @@ impl GovernanceContract {
             .instance()
             .get(&KEY_UPGRADE)
             .ok_or(GovernanceError::NoPendingUpgrade)?;
+
+        let now = env.ledger().timestamp();
+        if now >= pending.proposed_at.saturating_add(PROPOSAL_TTL_SECONDS) {
+            return Err(GovernanceError::ProposalExpired);
+        }
+
         if !pending.signers.iter().any(|s| s == signer) {
             return Err(GovernanceError::SignerNotAllowed);
         }
-        pending.approvals.set(signer, true);
+        pending.approvals.set(signer.clone(), true);
+        let approvals_so_far = pending.approvals.len();
+        let threshold = pending.threshold;
+        let wasm_hash = pending.wasm_hash.clone();
         env.storage().instance().set(&KEY_UPGRADE, &pending);
+
+        env.events().publish(
+            (symbol_short!("GovUpgA"), signer.clone()),
+            UpgradeApprovedEvent {
+                wasm_hash,
+                signer,
+                approvals_so_far,
+                threshold,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
         Ok(())
+    }
+
+    /// Cancel a pending upgrade. Only the current admin may do this.
+    /// After cancellation the process must restart from `propose_upgrade`.
+    pub fn cancel_upgrade(env: Env) -> Result<(), GovernanceError> {
+        Self::bump_instance_ttl(&env);
+        let admin = Self::read_admin(&env)?;
+        admin.require_auth();
+
+        let pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&KEY_UPGRADE)
+            .ok_or(GovernanceError::NoPendingUpgrade)?;
+
+        env.storage().instance().remove(&KEY_UPGRADE);
+
+        env.events().publish(
+            (symbol_short!("GovUpgC"), admin.clone()),
+            UpgradeCancelledEvent {
+                wasm_hash: pending.wasm_hash,
+                cancelled_by: admin,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Expire a pending upgrade proposal that has exceeded its TTL.
+    ///
+    /// Anyone can call this function once the proposal has passed its TTL.
+    /// This cleans up stale proposals and allows new ones to be created.
+    pub fn expire_upgrade(env: Env, caller: Address) -> Result<(), GovernanceError> {
+        Self::bump_instance_ttl(&env);
+        caller.require_auth();
+
+        let pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&KEY_UPGRADE)
+            .ok_or(GovernanceError::NoPendingUpgrade)?;
+
+        let now = env.ledger().timestamp();
+        let expiry_time = pending.proposed_at.saturating_add(PROPOSAL_TTL_SECONDS);
+
+        if now < expiry_time {
+            return Err(GovernanceError::UpgradeNotExpired);
+        }
+
+        env.storage().instance().remove(&KEY_UPGRADE);
+
+        env.events().publish(
+            (symbol_short!("GovUpgE"), caller.clone()),
+            UpgradeExpiredEvent {
+                wasm_hash: pending.wasm_hash,
+                expired_by: caller,
+                proposal_timestamp: pending.proposed_at,
+                expiry_timestamp: now,
+            },
+        );
+        Ok(())
+    }
+
+    /// Read the pending upgrade proposal, if any.
+    pub fn get_pending_upgrade(env: Env) -> Result<PendingUpgrade, GovernanceError> {
+        Self::bump_instance_ttl(&env);
+        env.storage()
+            .instance()
+            .get(&KEY_UPGRADE)
+            .ok_or(GovernanceError::NoPendingUpgrade)
     }
 
     /// Apply a previously proposed upgrade. Requires admin auth, a matching
@@ -396,7 +545,7 @@ impl GovernanceContract {
         env.storage().instance().set(&KEY_VERSION, &new_version);
         env.events().publish(
             (Symbol::new(&env, "ContractUpgraded"),),
-            (old_version, new_version),
+            (old_version, new_version, new_wasm_hash.clone()),
         );
 
         env.deployer().update_current_contract_wasm(new_wasm_hash);
@@ -568,6 +717,12 @@ impl GovernanceContract {
 
         if pending.status != ProposalStatus::Active {
             return Err(GovernanceError::ProposalNotActive);
+        }
+
+        // INV-3: proposal must not have expired
+        let now = env.ledger().timestamp();
+        if now >= pending.proposed_at.saturating_add(PROPOSAL_TTL_SECONDS) {
+            return Err(GovernanceError::ProposalExpired);
         }
 
         let is_valid = pending.signers.iter().any(|s| s == signer);

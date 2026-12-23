@@ -88,6 +88,25 @@ export const getRemittanceSchema = z.object({
   }),
 });
 
+// Schema for POST /remittances/:id/submit
+//
+// The path id must be a well-formed UUID so a malformed value is rejected
+// with a 400 before it reaches the SQL parameter of the lookup query.
+export const submitRemittanceSchema = z.object({
+  params: z.object({
+    id: z
+      .string()
+      .regex(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+        'Remittance ID must be a valid UUID',
+      )
+      .describe('Remittance ID (UUID format)'),
+  }),
+  body: z.object({
+    signedXdr: z.string().min(1, 'signedXdr is required').describe('Signed XDR transaction'),
+  }),
+});
+
 // Schema for seed remittance records (user_id, amount, month, status)
 export const seedRemittanceSchema = z.object({
   user_id: z.string().min(1, 'user_id is required'),
@@ -100,4 +119,5 @@ export const seedRemittanceSchema = z.object({
 export type CreateRemittanceInput = z.infer<typeof createRemittanceSchema>;
 export type GetRemittancesInput = z.infer<typeof getRemittancesSchema>;
 export type GetRemittanceInput = z.infer<typeof getRemittanceSchema>;
+export type SubmitRemittanceInput = z.infer<typeof submitRemittanceSchema>;
 export type SeedRemittanceInput = z.infer<typeof seedRemittanceSchema>;

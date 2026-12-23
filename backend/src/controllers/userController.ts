@@ -69,8 +69,7 @@ async function serializeProfile(row: UserProfileRow, req: Request) {
 }
 
 async function getOrCreateProfile(publicKey: string): Promise<UserProfileRow> {
-  const result = await query(
-    `WITH inserted AS (
+  const sql = `WITH inserted AS (
        INSERT INTO user_profiles (public_key, metadata)
        VALUES ($1, '{}'::jsonb)
        ON CONFLICT (public_key) DO NOTHING
@@ -79,9 +78,12 @@ async function getOrCreateProfile(publicKey: string): Promise<UserProfileRow> {
      SELECT * FROM inserted
      UNION ALL
      SELECT * FROM user_profiles WHERE public_key = $1
-     LIMIT 1`,
-    [publicKey],
-  );
+     LIMIT 1`;
+
+  let result = await query(sql, [publicKey]);
+  // A concurrent first request can win the insert after this statement's snapshot was taken,
+  // leaving both branches empty. A second statement sees the committed row.
+  if (result.rows.length === 0) result = await query(sql, [publicKey]);
 
   const profile = result.rows[0] as UserProfileRow | undefined;
   if (!profile) {
@@ -184,24 +186,29 @@ export const updateUserProfile = asyncHandler(async (req: Request, res: Response
   paramIndex = piiUpdates.nextParamIndex;
 
   if (input.locale !== undefined || input.avatarUrl !== undefined) {
-    const metadata = { ...metadataFrom(current) };
+    const removed: string[] = [];
+    const patch: Record<string, string> = {};
 
     if (input.locale === null) {
-      delete metadata.locale;
+      removed.push('locale');
     } else if (input.locale !== undefined) {
-      metadata.locale = input.locale;
+      patch.locale = input.locale;
     }
 
-    if (input.avatarUrl === null) {
-      delete metadata.avatarUrl;
-      delete metadata.avatar_url;
-    } else if (input.avatarUrl !== undefined) {
-      metadata.avatarUrl = input.avatarUrl;
-      delete metadata.avatar_url;
+    if (input.avatarUrl !== undefined) {
+      removed.push('avatar_url');
+      if (input.avatarUrl === null) {
+        removed.push('avatarUrl');
+      } else {
+        patch.avatarUrl = input.avatarUrl;
+      }
     }
 
-    updates.push(`metadata = $${paramIndex++}::jsonb`);
-    values.push(JSON.stringify(metadata));
+    // Merged in SQL so that concurrent updates to different keys do not overwrite each other.
+    updates.push(
+      `metadata = (COALESCE(metadata, '{}'::jsonb) - $${paramIndex++}::text[]) || $${paramIndex++}::jsonb`,
+    );
+    values.push(removed, JSON.stringify(patch));
   }
 
   if (updates.length === 0) {

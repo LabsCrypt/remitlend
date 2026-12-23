@@ -254,10 +254,11 @@ docker-compose \
 
 If deployment health checks fail, the workflow automatically:
 
-1. Pulls the `staging-previous` backend image.
-2. Pulls the `staging-previous` frontend image.
-3. Uses the generated rollback compose file.
-4. Restarts services with the previous image versions.
+1. Rolls back any database migrations newly applied during the failed deploy (`npm run migrate:down` for each migration applied since the pre-deploy state). Note: production and staging migrations should still follow expand-and-contract patterns where possible so schema changes remain backward-compatible.
+2. Pulls the `staging-previous` backend image.
+3. Pulls the `staging-previous` frontend image.
+4. Uses the generated rollback compose file.
+5. Restarts services with the previous image versions.
 
 ---
 

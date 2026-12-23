@@ -208,6 +208,31 @@ impl U256 {
     }
 }
 
+/// Multiply two non-negative `i128` values and floor-divide by a
+/// non-negative, nonzero denominator, returning both the quotient and the
+/// exact remainder (`0 <= remainder < d`).
+///
+/// Like [`mul_div`], the product `a * b` is evaluated exactly in 256 bits
+/// before the division, so this never overflows just because `a * b` does
+/// not fit in `i128` — only the final quotient must. Callers that also need
+/// the remainder (e.g. the largest-remainder distribution in
+/// [`crate::split_pro_rata`]) use this instead of `mul_div`, which only
+/// returns the rounded quotient.
+pub(crate) fn mul_floor_div_rem(a: i128, b: i128, d: i128) -> Result<(i128, i128), MathError> {
+    debug_assert!(a >= 0 && b >= 0 && d > 0);
+    if d == 0 {
+        return Err(MathError::DivByZero);
+    }
+
+    let product = U256::mul_u128(a as u128, b as u128);
+    let divisor = U256::from_u128(d as u128);
+    let (quotient, remainder) = product.divmod(&divisor);
+
+    let quotient = quotient.to_i128().ok_or(MathError::Overflow)?;
+    let remainder = remainder.to_i128().ok_or(MathError::Overflow)?;
+    Ok((quotient, remainder))
+}
+
 /// Multiply `a` by `b`, then divide by `d`, applying `mode` to the
 /// remainder.
 ///
