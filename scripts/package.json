@@ -15,7 +15,8 @@
     "check:error-code-mappings": "node check-error-code-mappings.mjs",
     "test:deploy": "tsx deploy.test.ts",
     "test:deploy-env": "tsx deploy-env.test.ts",
-    "test": "npm run test:env-docs && npm run test:contract-doc-sync && npm run test:error-code-mappings && npm run test:deploy && npm run test:deploy-env",
+    "test:deploy-resume": "tsx --test deploy-resume.test.ts",
+    "test": "npm run test:env-docs && npm run test:contract-doc-sync && npm run test:error-code-mappings && npm run test:deploy && npm run test:deploy-env && npm run test:deploy-resume",
     "money:property-test": "tsx money-property-test.ts"
   },
   "dependencies": {

@@ -8,6 +8,7 @@ type FakeRedis = {
   set: jest.Mock;
   del: jest.Mock;
   keys: jest.Mock;
+  scanIterator: jest.Mock;
   ping: jest.Mock;
   quit: jest.Mock;
   eval: jest.Mock;
@@ -21,6 +22,7 @@ const fakeRedis: FakeRedis = {
   set: jest.fn<() => Promise<string | null>>().mockResolvedValue('OK'),
   del: jest.fn<() => Promise<number>>().mockResolvedValue(1),
   keys: jest.fn<() => Promise<string[]>>().mockResolvedValue([]),
+  scanIterator: jest.fn().mockImplementation(async function* () {}),
   ping: jest.fn<() => Promise<string>>().mockResolvedValue('PONG'),
   quit: jest.fn<() => Promise<string>>().mockResolvedValue('OK'),
   eval: jest.fn<() => Promise<number>>().mockResolvedValue(0),
@@ -86,7 +88,9 @@ describe('cacheService', () => {
   });
 
   it('invalidatePattern deletes matching keys', async () => {
-    fakeRedis.keys.mockResolvedValueOnce(['a', 'b']);
+    fakeRedis.scanIterator.mockImplementationOnce(async function* () {
+      yield ['a', 'b'];
+    });
     await cacheService.invalidatePattern('p:*');
     expect(fakeRedis.del).toHaveBeenCalledWith(['a', 'b']);
   });

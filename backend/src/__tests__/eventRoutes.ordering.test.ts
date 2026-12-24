@@ -242,6 +242,18 @@ describe('GET /api/events/stream replay window', () => {
     expect(stream.raw).toBe('');
   });
 
+  it('does not fall back to the oldest events for an unknown borrower cursor', async () => {
+    openStream(`/api/events/stream?borrower=${BORROWER}`, {
+      ...bearer(BORROWER),
+      'Last-Event-ID': 'expired-cursor',
+    });
+    await waitForSubscribed('borrower');
+
+    const [sql] = mockQuery.mock.calls[0]!;
+    expect(sql).toContain('id > (SELECT id FROM contract_events WHERE event_id = $2)');
+    expect(sql).not.toContain('COALESCE');
+  });
+
   it('sends init with replayed 0 on a fresh borrower stream with no history', async () => {
     const stream = openStream(`/api/events/stream?borrower=${BORROWER}`, bearer(BORROWER));
     await waitFor(() => stream.raw.includes('event: init'), 'borrower init');
@@ -281,6 +293,15 @@ describe('GET /api/events/stream replay window', () => {
     expect(mockQuery).toHaveBeenCalledTimes(2);
     expect(mockQuery.mock.calls[0]![1]).toEqual(['evt-9']);
     expect(mockQuery.mock.calls[1]![1]).toEqual([9, 100]);
+  });
+
+  it('does not fall back to the oldest global events for an unknown admin cursor', async () => {
+    openStream('/api/events/stream', { ...bearer(ADMIN), 'Last-Event-ID': 'expired-cursor' });
+    await waitForSubscribed('admin');
+
+    const [sql] = mockQuery.mock.calls[0]!;
+    expect(sql).toContain('id > (SELECT id FROM contract_events WHERE event_id = $1)');
+    expect(sql).not.toContain('COALESCE');
   });
 });
 

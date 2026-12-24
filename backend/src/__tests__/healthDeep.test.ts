@@ -8,7 +8,7 @@ import request from 'supertest';
 
 const mockDbQuery = jest
   .fn<(sql?: unknown) => Promise<{ rows: Record<string, unknown>[]; rowCount: number }>>()
-  .mockResolvedValue({ rows: [{ last_indexed_ledger: 1000 }], rowCount: 1 });
+  .mockResolvedValue({ rows: [{ last_ledger: 1000 }], rowCount: 1 });
 
 jest.unstable_mockModule('../db/connection.js', () => ({
   withAdvisoryLock: async (_key: string, fn: () => Promise<unknown>) => fn(),
@@ -58,7 +58,7 @@ describe('GET /health/deep', () => {
       });
       mockDbQuery.mockImplementation(async (sql: unknown) => {
         if (typeof sql === 'string' && sql.includes('indexer_state')) {
-          return { rows: [{ last_indexed_ledger: 1000 }], rowCount: 1 };
+          return { rows: [{ last_ledger: 1000 }], rowCount: 1 };
         }
         return { rows: [{ '?column?': 1 }], rowCount: 1 };
       });
@@ -107,7 +107,7 @@ describe('GET /health/deep', () => {
       });
       mockDbQuery.mockImplementation(async (sql: unknown) => {
         if (typeof sql === 'string' && sql.includes('indexer_state')) {
-          return { rows: [{ last_indexed_ledger: 1000 }], rowCount: 1 };
+          return { rows: [{ last_ledger: 1000 }], rowCount: 1 };
         }
         return { rows: [{ '?column?': 1 }], rowCount: 1 };
       });
@@ -134,7 +134,7 @@ describe('GET /health/deep', () => {
       mockHealthCheck.mockResolvedValue({ connected: false });
       mockDbQuery.mockImplementation(async (sql: unknown) => {
         if (typeof sql === 'string' && sql.includes('indexer_state')) {
-          return { rows: [{ last_indexed_ledger: 1000 }], rowCount: 1 };
+          return { rows: [{ last_ledger: 1000 }], rowCount: 1 };
         }
         return { rows: [{ '?column?': 1 }], rowCount: 1 };
       });

@@ -135,15 +135,22 @@ export const streamEvents = asyncHandler(async (req: Request, res: Response) => 
     // Send replay events first (if Last-Event-ID is provided), otherwise
     // send recent events for initial context.
     try {
-      const cursor = await resolveReplayCursor(lastEventId);
-      if (cursor.found) {
-        const replayEvents = await fetchReplayEvents(borrower, cursor.id);
-        if (replayEvents.length > 0) {
-          for (const row of replayEvents) {
-            eventStreamService.sendEvent(res, mapLoanEventRow(row));
-          }
-        } else if (!lastEventId) {
-          res.write(`event: init\ndata: ${JSON.stringify({ type: 'init', replayed: 0 })}\n\n`);
+      const replayEvents = await query(
+        `SELECT event_id, event_type, loan_id, address, amount, ledger, ledger_closed_at, tx_hash
+           FROM contract_events
+           WHERE address = $1
+             AND (
+               $2::text IS NULL
+               OR id > (SELECT id FROM contract_events WHERE event_id = $2)
+             )
+           ORDER BY id ASC
+           LIMIT $3`,
+        [borrower, lastEventId, REPLAY_LIMIT],
+      );
+
+      if (replayEvents.rows.length > 0) {
+        for (const row of replayEvents.rows) {
+          eventStreamService.sendEvent(res, mapLoanEventRow(row as DbEventRow));
         }
       }
     } catch (err) {
@@ -153,11 +160,21 @@ export const streamEvents = asyncHandler(async (req: Request, res: Response) => 
     unsubscribe = eventStreamService.subscribeAddress(userKey, borrower, res);
   } else {
     try {
-      const cursor = await resolveReplayCursor(lastEventId);
-      if (cursor.found) {
-        const replayEvents = await fetchReplayEvents(undefined, cursor.id);
-        for (const row of replayEvents) {
-          eventStreamService.sendEvent(res, mapLoanEventRow(row));
+      const replayEvents = await query(
+        `SELECT event_id, event_type, loan_id, address, amount, ledger, ledger_closed_at, tx_hash
+           FROM contract_events
+           WHERE (
+             $1::text IS NULL
+             OR id > (SELECT id FROM contract_events WHERE event_id = $1)
+           )
+           ORDER BY id ASC
+           LIMIT $2`,
+        [lastEventId, REPLAY_LIMIT],
+      );
+
+      if (replayEvents.rows.length > 0) {
+        for (const row of replayEvents.rows) {
+          eventStreamService.sendEvent(res, mapLoanEventRow(row as DbEventRow));
         }
       }
     } catch (err) {

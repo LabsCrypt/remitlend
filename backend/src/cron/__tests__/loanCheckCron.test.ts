@@ -4,8 +4,8 @@ type CronCallback = () => Promise<void>;
 let capturedCallback: CronCallback | null = null;
 const mockScheduleStop = jest.fn();
 
-const mockQuery = jest.fn<() => Promise<{ rows: any[] }>>();
-const mockCreateNotification = jest.fn<() => Promise<any>>();
+const mockQuery = jest.fn<() => Promise<{ rows: Record<string, unknown>[] }>>();
+const mockCreateNotification = jest.fn<() => Promise<unknown>>();
 const mockRecordSuccess = jest.fn();
 const mockRecordFailure = jest.fn();
 
@@ -80,7 +80,7 @@ describe('loanDueCheckCron (#2028, #2116)', () => {
         userId: 'GBORROWER123',
         type: 'repayment_due',
         title: 'Repayment Due Soon',
-        message: 'Your repayment for loan #42 of 5 is due.',
+        message: 'Your repayment for loan #42 of 5.0000000 is due.',
         loanId: 42,
       });
       expect(mockRecordSuccess).toHaveBeenCalledWith('loanDueCheckCron', expect.any(Number));
@@ -206,8 +206,8 @@ describe('loanDueCheckCron (#2028, #2116)', () => {
       const callback = capturedCallback!;
 
       // Mock a slow query - returns a promise we can control
-      let resolveQuery: (value: { rows: any[] }) => void;
-      const queryPromise = new Promise<{ rows: any[] }>((resolve) => {
+      let resolveQuery: (value: { rows: Record<string, unknown>[] }) => void;
+      const queryPromise = new Promise<{ rows: Record<string, unknown>[] }>((resolve) => {
         resolveQuery = resolve;
       });
       mockQuery.mockReturnValueOnce(queryPromise);
@@ -340,7 +340,7 @@ describe('loanDueCheckCron (#2028, #2116)', () => {
 
       expect(mockCreateNotification).toHaveBeenCalledWith(
         expect.objectContaining({
-          message: 'Your repayment for loan #999 of 1000 is due.',
+          message: 'Your repayment for loan #999 of 1000.0000000 is due.',
         }),
       );
     });
@@ -357,7 +357,7 @@ describe('loanDueCheckCron (#2028, #2116)', () => {
 
       expect(mockCreateNotification).toHaveBeenCalledWith(
         expect.objectContaining({
-          message: 'Your repayment for loan #0 of 0 is due.',
+          message: 'Your repayment for loan #0 of 0.0000000 is due.',
         }),
       );
     });
