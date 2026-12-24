@@ -89,6 +89,14 @@ describe('SorobanService withdraw & emergency_withdraw', () => {
       expect(scValToNative(args[2])).toBe(1000n);
       expect(scValToNative(args[3])).toBe(9_500_000_000n);
     });
+
+    it('scales a decimal minAssetsOut to stroops in the withdraw invocation', async () => {
+      await sorobanService.buildWithdrawTx(providerAddress, tokenAddress, 1000, 99.5);
+
+      const passedTx = mockPrepareTransaction.mock.calls[0][0];
+      const args = passedTx.operations[0].func.invokeContract().args();
+      expect(scValToNative(args[3])).toBe(995_000_000n);
+    });
   });
 
   describe('buildEmergencyWithdrawTx', () => {
@@ -134,6 +142,14 @@ describe('SorobanService withdraw & emergency_withdraw', () => {
       expect(args.length).toBe(4);
       expect(scValToNative(args[2])).toBe(500n);
       expect(scValToNative(args[3])).toBe(4_800_000_000n);
+    });
+
+    it('scales a decimal minAssetsOut to stroops in the emergency_withdraw invocation', async () => {
+      await sorobanService.buildEmergencyWithdrawTx(providerAddress, tokenAddress, 500, 99.5);
+
+      const passedTx = mockPrepareTransaction.mock.calls[0][0];
+      const args = passedTx.operations[0].func.invokeContract().args();
+      expect(scValToNative(args[3])).toBe(995_000_000n);
     });
   });
 });
