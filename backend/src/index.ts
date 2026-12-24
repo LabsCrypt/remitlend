@@ -34,11 +34,12 @@ import {
   stopCrossContractReconciler,
 } from './services/crossContractReconciler.js';
 import { sorobanService } from './services/sorobanService.js';
+import { cacheService } from './services/cacheService.js';
 import { validateLoanConfigOnStartup } from './config/loanConfig.js';
 import { startLoanDueCheckCron, stopLoanDueCheckCron } from './cron/loanCheckCron.js';
 // Imported the score decay scheduler initialization wrapper
 import { startScoreDecayScheduler } from './cron/scoreDecayJob.js';
-import { initializePauseState } from './middleware/pauseGuard.js';
+import { initializePauseState, stopPauseStateRefresh } from './middleware/pauseGuard.js';
 
 const port = process.env.PORT || 3001;
 
@@ -123,6 +124,7 @@ const shutdown = async (signal: 'SIGTERM' | 'SIGINT') => {
     stopScoreReconciliationScheduler();
     stopCrossContractReconciler();
     stopNotificationCleanupScheduler();
+    stopPauseStateRefresh();
 
     if (
       typeof (eventStreamService as unknown as { closeAll: (reason: string) => void }).closeAll ===
@@ -145,6 +147,7 @@ const shutdown = async (signal: 'SIGTERM' | 'SIGINT') => {
       });
     });
 
+    await cacheService.close();
     await closePool();
     logger.info('Database pool drained.');
     process.exit(0);
