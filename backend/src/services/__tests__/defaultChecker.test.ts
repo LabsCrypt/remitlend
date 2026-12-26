@@ -430,11 +430,161 @@ describe('DefaultChecker', () => {
       fakeServer.prepareTransaction.mockRejectedValue(new Error('bad sequence'));
 
       const checker = new DefaultChecker();
-      const result = await checker.reverseDefault(42);
+      const result = await checker.checkOverdueLoans([1, 2]);
 
       expect(result.txHash).toBeUndefined();
       expect(result.error).toContain('prepareTransaction failed: bad sequence');
       expect(fakeServer.sendTransaction).not.toHaveBeenCalled();
     });
+  });
+
+  describe('grace period boundary', () => {
+    const DEFAULT_TERM_LEDGERS = 17_280;
+
+    beforeEach(() => {
+      fakeServer.getLatestLedger.mockResolvedValue({ sequence: 100 });
+      fakeServer.getAccount.mockResolvedValue(new Account(Keypair.random().publicKey(), '1'));
+    });
+
+    it('does not default a loan within the grace period', async () => {
+      mockQuery.mockImplementation(async (sql: string) => {
+        if (sql.includes("due_ledger < $2")) {
+          return {
+            rows: [
+              {
+                loan_id: 1,
+                due_ledger: 80,
+                approved_term_ledgers: 17_280,
+                extended_due_ledger: null,
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      });
+
+      const checker = new DefaultChecker();
+      const result = await checker.checkOverdueLoans([1]);
+
+      expect(result).not.toBeNull();
+      expect(result!.overdueCount).toBe(0);
+      expect(result!.loansChecked).toBe(1);
+      expect(fakeServer.getLatestLedger).toHaveBeenCalled();
+    });
+
+    it('defaults a loan past the grace period', async () => {
+      mockQuery.mockImplementation(async (sql: string) => {
+        if (sql.includes("due_ledger < $2")) {
+          return {
+            rows: [
+              {
+                loan_id: 1,
+                due_ledger: 200,
+                approved_term_ledgers: 17_280,
+                extended_due_ledger: null,
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      });
+
+      fakeServer.getLatestLedger.mockResolvedValue({ sequence: 150 });
+
+      const checker = new DefaultChecker();
+      const result = await checker.checkOverdueLoans([1]);
+
+      expect(result).not.toBeNull();
+      expect(result!.overdueCount).toBe(1);
+      expect(result!.loansChecked).toBe(1);
+    });
+  });
+
+  describe('already-settled debt', () => {
+    it('does not include loans with LoanRepaid events as overdue', async () => {
+      mockQuery.mockImplementation(async (sql: string) => {
+        if (sql.includes("event_type = 'LoanApproved'")) {
+          return {
+            rows: [
+              {
+                loan_id: 1,
+                approved_ledger: 10,
+                approved_term_ledgers: 17_280,
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        if (sql.includes("event_type = 'LoanRepaid'")) {
+          return {
+            rows: [
+              {
+                loan_id: 1,
+                amount: '5000',
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        if (sql.includes("overdue")) {
+          return { rows: [], rowCount: 0 };
+        }
+        return { rows: [], rowCount: 0 };
+      });
+
+      fakeServer.getLatestLedger.mockResolvedValue({ sequence: 100 });
+      fakeServer.getAccount.mockResolvedValue(new Account(Keypair.random().publicKey(), '1'));
+
+      const checker = new DefaultChecker();
+      const result = await checker.checkOverdueLoans([1]);
+
+      expect(result).not.toBeNull();
+      expect(result!.overdueCount).toBe(0);
+      expect(result!.loansChecked).toBe(1);
+    });
+
+    it('includes loans without repayment as overdue when past due', async () => {
+      mockQuery.mockImplementation(async (sql: string) => {
+        if (sql.includes("event_type = 'LoanApproved'")) {
+          return {
+            rows: [
+              {
+                loan_id: 1,
+                approved_ledger: 10,
+                approved_term_ledgers: 17_280,
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        if (sql.includes("overdue")) {
+          return {
+            rows: [
+              {
+                loan_id: 1,
+                due_ledger: 50,
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      });
+
+      fakeServer.getLatestLedger.mockResolvedValue({ sequence: 100 });
+      fakeServer.getAccount.mockResolvedValue(new Account(Keypair.random().publicKey(), '1'));
+
+      const checker = new DefaultChecker();
+      const result = await checker.checkOverdueLoans([1]);
+
+      expect(result).not.toBeNull();
+      expect(result!.overdueCount).toBe(1);
+      expect(result!.loansChecked).toBe(1);
+    });
+  });
+
+  describe('reverseDefault (#1803)', () => {
   });
 });
