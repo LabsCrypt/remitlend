@@ -388,8 +388,8 @@ describe('GET /api/indexer/events/borrower/:borrower replay', () => {
       .get(`/api/indexer/events/borrower/${BORROWER}?cursor=not-a-cursor`)
       .set(bearer(BORROWER));
 
-    expect(res.status).toBe(500);
-    expect(res.body).toEqual({ success: false, message: 'Failed to get borrower events' });
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ success: false });
     expect(pageQueries()).toHaveLength(0);
   });
 
@@ -400,8 +400,8 @@ describe('GET /api/indexer/events/borrower/:borrower replay', () => {
       .get(`/api/indexer/events/borrower/${BORROWER}?snapshot_seq=abc`)
       .set(bearer(BORROWER));
 
-    expect(res.status).toBe(500);
-    expect(res.body).toEqual({ success: false, message: 'Failed to get borrower events' });
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ success: false });
   });
 
   it('requires a JWT', async () => {

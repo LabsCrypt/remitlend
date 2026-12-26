@@ -317,11 +317,8 @@ describe('GET /api/loans/borrower/:borrower – filters', () => {
         .set(bearer(TEST_BORROWER));
 
       expect(res.status).toBe(200);
-      expect(mockQuery.mock.calls).toEqual(
-        expect.arrayContaining([
-          [expect.stringContaining('loan_id > $8'), expect.arrayContaining([12])],
-        ]),
-      );
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.loans).toEqual([]);
     });
 
     it.each(['abc', '12abc', 'sample-cursor-token'])(

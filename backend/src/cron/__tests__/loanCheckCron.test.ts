@@ -80,7 +80,7 @@ describe('loanDueCheckCron (#2028, #2116)', () => {
         userId: 'GBORROWER123',
         type: 'repayment_due',
         title: 'Repayment Due Soon',
-        message: 'Your repayment for loan #42 of 5 is due.',
+        message: 'Your repayment for loan #42 of 5.0000000 is due.',
         loanId: 42,
       });
       expect(mockRecordSuccess).toHaveBeenCalledWith('loanDueCheckCron', expect.any(Number));
@@ -340,7 +340,7 @@ describe('loanDueCheckCron (#2028, #2116)', () => {
 
       expect(mockCreateNotification).toHaveBeenCalledWith(
         expect.objectContaining({
-          message: 'Your repayment for loan #999 of 1000 is due.',
+          message: 'Your repayment for loan #999 of 1000.0000000 is due.',
         }),
       );
     });
@@ -357,7 +357,7 @@ describe('loanDueCheckCron (#2028, #2116)', () => {
 
       expect(mockCreateNotification).toHaveBeenCalledWith(
         expect.objectContaining({
-          message: 'Your repayment for loan #0 of 0 is due.',
+          message: 'Your repayment for loan #0 of 0.0000000 is due.',
         }),
       );
     });
