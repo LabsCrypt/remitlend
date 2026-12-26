@@ -15,7 +15,7 @@ import * as dotenv from 'dotenv';
 
 dotenv.config();
 
-const CONFIG_PATH = path.join(__dirname, 'deploy-config.json');
+export const DEFAULT_CONFIG_PATH = path.join(__dirname, 'deploy-config.json');
 const POLL_INTERVAL_MS = 2000;
 export const MAX_POLL_ATTEMPTS = 60;
 const ENV_BLOCK_HEADER = '# RemitLend contracts';
@@ -184,11 +184,71 @@ export const runStep = async (
 
 let resumeState: { state: DeployState; path: string } | null = null;
 
+/** The checkpoint key of one WASM upload: the contract name and the SHA-256 of its bytes. */
+export const uploadStepKey = (contractName: string, wasmHash: Buffer): string =>
+    `upload:${contractName}:${wasmHash.toString('hex')}`;
+
+export interface DeployNetworkConfig {
+    rpcUrl: string;
+    networkPassphrase: string;
+    admin?: string;
+    token: string;
+    contracts: Record<string, { wasm: string }>;
+}
+
+export interface DeploySettings {
+    network: string;
+    /** Absolute path of the config file that was read. */
+    configPath: string;
+    config: DeployNetworkConfig;
+    rpcUrl: string;
+    networkPassphrase: string;
+    secretKey: string;
+}
+
+/**
+ * Reads the deploy settings for `network`. The environment can override the
+ * config file (see docs/ENVIRONMENT.md, "Contracts / Scripts"):
+ *
+ * - `SECRET_KEY` (required): the deployer's secret key, the only signer.
+ * - `DEPLOY_CONFIG_PATH`: the config file, relative to the working directory;
+ *   defaults to `scripts/deploy-config.json`.
+ * - `SOROBAN_RPC_URL`, `SOROBAN_NETWORK_PASSPHRASE`: override the network's
+ *   `rpcUrl` and `networkPassphrase` from the config file.
+ */
+export async function resolveDeploySettings(
+    network: string,
+    env: NodeJS.ProcessEnv = process.env,
+): Promise<DeploySettings> {
+    const configPath = env.DEPLOY_CONFIG_PATH
+        ? path.resolve(env.DEPLOY_CONFIG_PATH)
+        : DEFAULT_CONFIG_PATH;
+    if (!(await fs.pathExists(configPath))) {
+        throw new Error(`Deploy config not found at ${configPath} (set DEPLOY_CONFIG_PATH or create it).`);
+    }
+    const config = (await fs.readJson(configPath))[network] as DeployNetworkConfig | undefined;
+    if (!config) throw new Error(`No config for network: ${network} in ${configPath}`);
+
+    const secretKey = env.SECRET_KEY;
+    if (!secretKey) throw new Error('SECRET_KEY environment variable is required');
+
+    const rpcUrl = env.SOROBAN_RPC_URL || config.rpcUrl;
+    const networkPassphrase = env.SOROBAN_NETWORK_PASSPHRASE || config.networkPassphrase;
+    if (!rpcUrl) throw new Error(`No RPC URL: set SOROBAN_RPC_URL or ${network}.rpcUrl in ${configPath}`);
+    if (!networkPassphrase) {
+        throw new Error(
+            `No network passphrase: set SOROBAN_NETWORK_PASSPHRASE or ${network}.networkPassphrase in ${configPath}`,
+        );
+    }
+
+    return { network, configPath, config, rpcUrl, networkPassphrase, secretKey };
+}
+
 const step = (key: string, fn: () => Promise<string>): Promise<string> =>
     resumeState ? runStep(resumeState.state, resumeState.path, key, fn) : fn();
 
 async function sendTx(
-    server: Rpc.Server,
+    server: Pick<Rpc.Server, 'simulateTransaction' | 'prepareTransaction' | 'sendTransaction' | 'getTransaction'>,
     tx: ReturnType<TransactionBuilder['build']>,
     account: Keypair,
 ): Promise<Rpc.Api.GetSuccessfulTransactionResponse> {
@@ -217,28 +277,35 @@ async function sendTx(
 }
 
 // Upload WASM bytecode to the network and return its SHA-256 hash.
-// If the same WASM was uploaded before the hash is already indexed, but the
-// operation is idempotent and safe to repeat.
+//
+// The upload is checkpointed under the contract name and the hash of the
+// bytes, so resuming a failed deployment skips binaries it already uploaded
+// (no account read, no transaction), while a rebuilt binary has a new hash and
+// is uploaded again.
 export async function uploadWasm(
-    server: Rpc.Server,
+    server: Pick<Rpc.Server, 'getAccount'> & Parameters<typeof sendTx>[0],
     wasmPath: string,
     account: Keypair,
     networkPassphrase: string,
+    contractName: string = path.basename(wasmPath).replace(/(\.optimized)?\.wasm$/, ''),
 ): Promise<Buffer> {
     const resolvedPath = resolveWasmPath(wasmPath);
     const wasm = await fs.readFile(resolvedPath);
     const wasmHash = computeWasmHash(wasm);
 
-    console.log(`  uploading ${path.basename(resolvedPath)} (hash ${wasmHash.toString('hex').slice(0, 12)}…)`);
+    const uploaded = await step(uploadStepKey(contractName, wasmHash), async () => {
+        console.log(`  uploading ${path.basename(resolvedPath)} (hash ${wasmHash.toString('hex').slice(0, 12)}…)`);
 
-    const source = await server.getAccount(account.publicKey());
-    const tx = new TransactionBuilder(source, { fee: '100000', networkPassphrase })
-        .addOperation(Operation.uploadContractWasm({ wasm }))
-        .setTimeout(30)
-        .build();
+        const source = await server.getAccount(account.publicKey());
+        const tx = new TransactionBuilder(source, { fee: '100000', networkPassphrase })
+            .addOperation(Operation.uploadContractWasm({ wasm }))
+            .setTimeout(30)
+            .build();
 
-    await sendTx(server, tx, account);
-    return wasmHash;
+        await sendTx(server, tx, account);
+        return wasmHash.toString('hex');
+    });
+    return Buffer.from(uploaded, 'hex');
 }
 
 // Instantiate a contract from an uploaded WASM hash. Returns the new contract ID.
@@ -268,36 +335,47 @@ async function createInstance(
 }
 
 // Call a contract function with positional arguments.
-async function invoke(
-    server: Rpc.Server,
+//
+// The account read and transaction build happen inside the checkpointed step,
+// so a resumed deployment makes no RPC call for an invocation it already ran.
+export async function invoke(
+    server: Pick<Rpc.Server, 'getAccount'> & Parameters<typeof sendTx>[0],
     contractId: string,
     method: string,
     args: unknown[],
     account: Keypair,
     networkPassphrase: string,
 ): Promise<void> {
-    const source = await server.getAccount(account.publicKey());
-    const tx = new TransactionBuilder(source, { fee: '100000', networkPassphrase })
-        .addOperation(
-            Operation.invokeHostFunction({
-                func: xdr.HostFunction.hostFunctionTypeInvokeContract(
-                    new xdr.InvokeContractArgs({
-                        contractAddress: Address.fromString(contractId).toScAddress(),
-                        functionName: method,
-                        args: args.map(arg => nativeToScVal(arg)),
-                    }),
-                ),
-                auth: [],
-            }),
-        )
-        .setTimeout(30)
-        .build();
-
     await step(`invoke:${contractId}:${method}`, async () => {
+        const source = await server.getAccount(account.publicKey());
+        const tx = new TransactionBuilder(source, { fee: '100000', networkPassphrase })
+            .addOperation(
+                Operation.invokeHostFunction({
+                    func: xdr.HostFunction.hostFunctionTypeInvokeContract(
+                        new xdr.InvokeContractArgs({
+                            contractAddress: Address.fromString(contractId).toScAddress(),
+                            functionName: method,
+                            args: args.map(arg => nativeToScVal(arg)),
+                        }),
+                    ),
+                    auth: [],
+                }),
+            )
+            .setTimeout(30)
+            .build();
+
         await sendTx(server, tx, account);
         return 'done';
     });
 }
+
+/**
+ * Points the checkpoint helpers at a state file, or clears them with `null`
+ * (every step then runs). For tests, and for `main()`.
+ */
+export const setResumeState = (next: { state: DeployState; path: string } | null): void => {
+    resumeState = next;
+};
 
 export interface DeployedContracts {
     nftContractId: string;
@@ -340,26 +418,27 @@ export function buildBackendEnvBlock(
 
 async function main() {
     const network = process.argv[2] || 'testnet';
-    const config = (await fs.readJson(CONFIG_PATH))[network];
-    if (!config) throw new Error(`No config for network: ${network}`);
-
-    const secretKey = process.env.SECRET_KEY;
-    if (!secretKey) throw new Error('SECRET_KEY environment variable is required');
+    const settings = await resolveDeploySettings(network);
+    const { config, secretKey } = settings;
+    // WASM paths in the config are relative to the config file's directory.
+    const configDir = path.dirname(settings.configPath);
 
     const account = Keypair.fromSecret(secretKey);
     // Fall back to the deployer's own key when admin is not set in config.
     const adminAddr = resolveAdminAddress(config.admin, account.publicKey());
 
     const statePath = path.join(__dirname, `.deploy-state.${network}.json`);
-    resumeState = {
+    setResumeState({
         path: statePath,
         state: (await fs.pathExists(statePath)) ? await fs.readJson(statePath) : {},
-    };
+    });
 
-    const server = new Rpc.Server(config.rpcUrl);
-    const passphrase = config.networkPassphrase;
+    const server = new Rpc.Server(settings.rpcUrl);
+    const passphrase = settings.networkPassphrase;
 
     console.log(`\nRemitLend deployment → ${network}`);
+    console.log(`config: ${settings.configPath}`);
+    console.log(`rpc   : ${settings.rpcUrl}`);
     console.log(`admin : ${adminAddr}`);
     console.log(`token : ${config.token}\n`);
 
@@ -367,27 +446,31 @@ async function main() {
     console.log('[1/4] Uploading WASM binaries…');
     const nftWasmHash = await uploadWasm(
         server,
-        path.resolve(__dirname, config.contracts.remittance_nft.wasm),
+        path.resolve(configDir, config.contracts.remittance_nft.wasm),
         account,
         passphrase,
+        'remittance_nft',
     );
     const poolWasmHash = await uploadWasm(
         server,
-        path.resolve(__dirname, config.contracts.lending_pool.wasm),
+        path.resolve(configDir, config.contracts.lending_pool.wasm),
         account,
         passphrase,
+        'lending_pool',
     );
     const managerWasmHash = await uploadWasm(
         server,
-        path.resolve(__dirname, config.contracts.loan_manager.wasm),
+        path.resolve(configDir, config.contracts.loan_manager.wasm),
         account,
         passphrase,
+        'loan_manager',
     );
     const govWasmHash = await uploadWasm(
         server,
-        path.resolve(__dirname, config.contracts.multisig_governance.wasm),
+        path.resolve(configDir, config.contracts.multisig_governance.wasm),
         account,
         passphrase,
+        'multisig_governance',
     );
 
     // ── 2. Instantiate contracts ────────────────────────────────────────────────

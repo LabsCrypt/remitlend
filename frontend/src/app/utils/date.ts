@@ -9,5 +9,12 @@ export function formatDate(
   locale: string,
   options: Intl.DateTimeFormatOptions = defaultDateOptions,
 ): string {
-  return new Intl.DateTimeFormat(locale, options).format(new Date(iso));
+  if (!iso) {
+    return "—";
+  }
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return "—";
+  }
+  return new Intl.DateTimeFormat(locale, options).format(date);
 }

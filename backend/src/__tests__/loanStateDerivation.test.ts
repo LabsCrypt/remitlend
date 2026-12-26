@@ -11,6 +11,8 @@ jest.unstable_mockModule('../db/connection.js', () => ({
   query: mockQuery,
   getClient: jest.fn(),
   withAdvisoryLock: jest.fn(),
+  withTransaction: async (fn: (client: { query: typeof mockQuery }) => Promise<unknown>) =>
+    fn({ query: mockQuery }),
 }));
 
 const { getLoanSummary } = await import('../utils/loanState.js');

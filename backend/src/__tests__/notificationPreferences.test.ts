@@ -18,7 +18,8 @@ await jest.unstable_mockModule('../db/connection.js', () => ({
   query: mockQuery,
   getClient: jest.fn(),
   closePool: jest.fn(),
-  withTransaction: jest.fn(),
+  withTransaction: async (fn: (client: { query: typeof mockQuery }) => Promise<unknown>) =>
+    fn({ query: mockQuery }),
 }));
 
 await jest.unstable_mockModule('../services/cacheService.js', () => ({
