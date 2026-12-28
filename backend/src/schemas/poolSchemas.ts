@@ -7,14 +7,14 @@ export const buildPoolTransactionSchema = z.object({
   token: stellarAddressSchema,
   amount: positiveAmountSchema,
   minSharesOut: z.number().nonnegative().optional(),
-  minAssetsOut: z.number().int().nonnegative().optional(),
+  minAssetsOut: z.number().nonnegative().optional(),
 });
 
 export const emergencyWithdrawSchema = z.object({
   depositorPublicKey: stellarAddressSchema,
   token: stellarAddressSchema,
   shares: positiveAmountSchema,
-  minAssetsOut: z.number().int().nonnegative().optional(),
+  minAssetsOut: z.number().nonnegative().optional(),
 });
 
 export const getDepositorYieldHistorySchema = z.object({

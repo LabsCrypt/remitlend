@@ -418,15 +418,29 @@ describe('withdrawal amount boundaries', () => {
     expect(mockBuildWithdrawTx).toHaveBeenCalledWith(ADMIN_KEY, TOKEN, 10, 0);
   });
 
+  it('passes a fractional minAssetsOut through to the withdraw builder', async () => {
+    const res = await post('/build-withdraw', withdrawBody(100, { minAssetsOut: 99.5 }));
+
+    expect(res.status).toBe(200);
+    expect(mockBuildWithdrawTx).toHaveBeenCalledWith(ADMIN_KEY, TOKEN, 100, 99.5);
+  });
+
+  it('passes a fractional minAssetsOut through to the emergency withdraw builder', async () => {
+    const res = await post('/build-emergency-withdraw', {
+      depositorPublicKey: ADMIN_KEY,
+      token: TOKEN,
+      shares: 100,
+      minAssetsOut: 99.5,
+    });
+
+    expect(res.status).toBe(200);
+    expect(mockBuildEmergencyWithdrawTx).toHaveBeenCalledWith(ADMIN_KEY, TOKEN, 100, 99.5);
+  });
+
   it.each([
     { label: 'zero shares', body: withdrawBody(0), field: 'amount' },
     { label: 'negative shares', body: withdrawBody(-5), field: 'amount' },
     { label: 'shares as a string', body: withdrawBody('100'), field: 'amount' },
-    {
-      label: 'a fractional minAssetsOut',
-      body: withdrawBody(10, { minAssetsOut: 1.5 }),
-      field: 'minAssetsOut',
-    },
     {
       label: 'a negative minAssetsOut',
       body: withdrawBody(10, { minAssetsOut: -1 }),
