@@ -14,6 +14,7 @@ import { jest, describe, it, expect, beforeAll, beforeEach, afterEach } from '@j
 // Mock declarations
 // --------------------------------------------------------------------------
 
+let mockRpcServer: jest.Mock;
 let mockWithTransaction: jest.Mock;
 let mockUpdateUserScoresBulk: jest.Mock;
 let mockSorobanGetScoreConfig: jest.Mock;
@@ -357,24 +358,27 @@ beforeAll(async () => {
     runWithRequestContext: jest.fn((_id: string, fn: () => Promise<unknown>) => fn()),
   }));
 
-  jest.unstable_mockModule('@stellar/stellar-sdk', () => ({
-    rpc: {
-      Server: jest.fn<(...args: unknown[]) => unknown>().mockImplementation(() => ({
-        getEvents: jest
-          .fn<() => Promise<{ events: unknown[] }>>()
-          .mockResolvedValue({ events: [] } as never),
-        getLatestLedger: jest
-          .fn<() => Promise<{ sequence: number }>>()
-          .mockResolvedValue({ sequence: 0 } as never),
-      })),
-    },
-    scValToNative: jest.fn((val: Record<string, unknown>) => {
-      const v = val as Record<string, unknown>;
-      if (v._val !== undefined) return v._val;
-      return (v.sym as unknown as () => { toString: () => string })?.()?.toString?.() ?? '';
-    }),
-    xdr: { ScVal: {} as never },
-  }));
+  jest.unstable_mockModule('@stellar/stellar-sdk', () => {
+    mockRpcServer = jest.fn<(...args: unknown[]) => unknown>().mockImplementation(() => ({
+      getEvents: jest
+        .fn<() => Promise<{ events: unknown[] }>>()
+        .mockResolvedValue({ events: [] } as never),
+      getLatestLedger: jest
+        .fn<() => Promise<{ sequence: number }>>()
+        .mockResolvedValue({ sequence: 0 } as never),
+    }));
+    return {
+      rpc: {
+        Server: mockRpcServer,
+      },
+      scValToNative: jest.fn((val: Record<string, unknown>) => {
+        const v = val as Record<string, unknown>;
+        if (v._val !== undefined) return v._val;
+        return (v.sym as unknown as () => { toString: () => string })?.()?.toString?.() ?? '';
+      }),
+      xdr: { ScVal: {} as never },
+    };
+  });
 
   jest.unstable_mockModule('../../errors/AppError.js', () => ({
     AppError: { badRequest: (msg: string) => new Error(msg) },
@@ -710,5 +714,23 @@ describe('EventIndexer – transaction atomicity via ingestRawEvents', () => {
     const [updates] = mockUpdateUserScoresBulk.mock.calls[0] as [Map<string, number>];
     // 4 × repaymentDelta(10) for borrower "addr"
     expect(updates.get('addr')).toBe(40);
+  });
+});
+
+describe('EventIndexer – Soroban RPC allowHttp', () => {
+  it.each([
+    ['http://localhost:8000', true],
+    ['https://soroban-testnet.stellar.org', false],
+  ])('passes allowHttp=%s -> %s for the config constructor', (rpcUrl, allowHttp) => {
+    new EventIndexer({ rpcUrl, contractIds: ['CONTRACT001'] });
+    expect(mockRpcServer).toHaveBeenCalledWith(rpcUrl, { allowHttp });
+  });
+
+  it.each([
+    ['http://localhost:8000', true],
+    ['https://soroban-testnet.stellar.org', false],
+  ])('passes allowHttp=%s -> %s for the rpcUrl constructor', (rpcUrl, allowHttp) => {
+    new EventIndexer(rpcUrl, 'CONTRACT001');
+    expect(mockRpcServer).toHaveBeenCalledWith(rpcUrl, { allowHttp });
   });
 });

@@ -122,6 +122,10 @@ interface ProcessChunkResult {
   insertedEvents: number;
 }
 
+function createRpcServer(rpcUrl: string): SorobanRpc.Server {
+  return new SorobanRpc.Server(rpcUrl, { allowHttp: rpcUrl.startsWith('http://') });
+}
+
 export class EventIndexer {
   private readonly rpc: SorobanRpc.Server;
   private readonly contractIds: string[];
@@ -144,14 +148,14 @@ export class EventIndexer {
       if (!contractId) {
         throw new Error('contractId is required when using rpcUrl constructor');
       }
-      this.rpc = new SorobanRpc.Server(configOrRpcUrl);
+      this.rpc = createRpcServer(configOrRpcUrl);
       this.contractIds = [contractId];
       this.pollIntervalMs = 30_000;
       this.batchSize = 100;
       return;
     }
 
-    this.rpc = new SorobanRpc.Server(configOrRpcUrl.rpcUrl);
+    this.rpc = createRpcServer(configOrRpcUrl.rpcUrl);
     const configuredIds = configOrRpcUrl.contractIds ?? [];
     const configuredFromObjects = (configOrRpcUrl.contractConfigs ?? []).map(
       (config) => config.contractId,
