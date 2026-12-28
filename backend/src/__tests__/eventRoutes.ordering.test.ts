@@ -84,6 +84,15 @@ const eventRow = (id: string, overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
+const mockCursorAndReplay = (cursorId: number, rows: Record<string, unknown>[]) => {
+  mockQuery.mockImplementation(async (text: string) => {
+    if (text.includes('SELECT id FROM contract_events')) {
+      return { rows: [{ id: cursorId }] };
+    }
+    return { rows };
+  });
+};
+
 // ── Raw SSE client ───────────────────────────────────────────────────────────
 
 interface Stream {
@@ -165,9 +174,7 @@ afterEach(() => {
 
 describe('GET /api/events/stream replay ordering', () => {
   it('orders replay by insertion id so ledger ties keep a stable order', async () => {
-    mockQuery.mockResolvedValue({
-      rows: [eventRow('evt-b'), eventRow('evt-a'), eventRow('evt-c')],
-    });
+    mockCursorAndReplay(0, [eventRow('evt-b'), eventRow('evt-a'), eventRow('evt-c')]);
 
     const stream = openStream(`/api/events/stream?borrower=${BORROWER}`, {
       ...bearer(BORROWER),
@@ -178,14 +185,17 @@ describe('GET /api/events/stream replay ordering', () => {
     // All three rows share ledger and close time: the stream must keep the
     // DB's id order rather than re-sorting by ledger or event id.
     expect(frameIds(stream.raw)).toEqual(['evt-b', 'evt-a', 'evt-c']);
-    const [sql] = mockQuery.mock.calls[0]!;
-    expect(sql).toContain('ORDER BY id ASC');
+    const replayCall = mockQuery.mock.calls.find(([sql]) =>
+      sql.includes('AND ($2::bigint IS NULL OR id > $2)'),
+    );
+    expect(replayCall?.[0]).toContain('ORDER BY id ASC');
   });
 
   it('does not re-sort replay rows by ledger', async () => {
-    mockQuery.mockResolvedValue({
-      rows: [eventRow('evt-1', { ledger: 7002 }), eventRow('evt-2', { ledger: 7001 })],
-    });
+    mockCursorAndReplay(0, [
+      eventRow('evt-1', { ledger: 7002 }),
+      eventRow('evt-2', { ledger: 7001 }),
+    ]);
 
     const stream = openStream('/api/events/stream', {
       ...bearer(ADMIN),
@@ -202,14 +212,34 @@ describe('GET /api/events/stream replay ordering', () => {
 
 describe('GET /api/events/stream replay window', () => {
   it('resumes after a trimmed Last-Event-ID with a 100-row cap', async () => {
+    mockCursorAndReplay(42, []);
+
     openStream(`/api/events/stream?borrower=${BORROWER}`, {
       ...bearer(BORROWER),
       'Last-Event-ID': '  evt-42  ',
     });
     await waitForSubscribed('borrower');
 
+    expect(mockQuery).toHaveBeenCalledTimes(2);
+    expect(mockQuery.mock.calls[0]![1]).toEqual(['evt-42']);
+    expect(mockQuery.mock.calls[1]![1]).toEqual([BORROWER, 42, 100]);
+  });
+
+  it('does not replay oldest history when Last-Event-ID is unknown', async () => {
+    mockQuery.mockResolvedValue({ rows: [] });
+
+    const stream = openStream(`/api/events/stream?borrower=${BORROWER}`, {
+      ...bearer(BORROWER),
+      'Last-Event-ID': 'evt-expired',
+    });
+    await waitForSubscribed('borrower');
+    await waitFor(() => stream.status !== 0, 'response headers');
+    await sleep(50);
+
     expect(mockQuery).toHaveBeenCalledTimes(1);
-    expect(mockQuery.mock.calls[0]![1]).toEqual([BORROWER, 'evt-42', 100]);
+    expect(mockQuery.mock.calls[0]![0]).toContain('WHERE event_id = $1');
+    expect(mockQuery.mock.calls[0]![1]).toEqual(['evt-expired']);
+    expect(stream.raw).toBe('');
   });
 
   it('does not fall back to the oldest events for an unknown borrower cursor', async () => {
@@ -255,10 +285,14 @@ describe('GET /api/events/stream replay window', () => {
   });
 
   it('replays the global feed for an admin with the same cap', async () => {
+    mockCursorAndReplay(9, []);
+
     openStream('/api/events/stream', { ...bearer(ADMIN), 'Last-Event-ID': 'evt-9' });
     await waitForSubscribed('admin');
 
-    expect(mockQuery.mock.calls[0]![1]).toEqual(['evt-9', 100]);
+    expect(mockQuery).toHaveBeenCalledTimes(2);
+    expect(mockQuery.mock.calls[0]![1]).toEqual(['evt-9']);
+    expect(mockQuery.mock.calls[1]![1]).toEqual([9, 100]);
   });
 
   it('does not fall back to the oldest global events for an unknown admin cursor', async () => {
@@ -275,7 +309,7 @@ describe('GET /api/events/stream replay window', () => {
 
 describe('GET /api/events/stream missing payloads', () => {
   it('fills defaults for missing columns instead of dropping the event', async () => {
-    mockQuery.mockResolvedValue({ rows: [{ event_id: 'evt-sparse', borrower: BORROWER }] });
+    mockCursorAndReplay(0, [{ event_id: 'evt-sparse', borrower: BORROWER }]);
 
     const stream = openStream(`/api/events/stream?borrower=${BORROWER}`, {
       ...bearer(BORROWER),
@@ -296,7 +330,7 @@ describe('GET /api/events/stream missing payloads', () => {
   });
 
   it('emits an empty id when a row has no event_id', async () => {
-    mockQuery.mockResolvedValue({ rows: [{ event_type: 'LoanRequested' }] });
+    mockCursorAndReplay(0, [{ event_type: 'LoanRequested' }]);
 
     const stream = openStream(`/api/events/stream?borrower=${BORROWER}`, {
       ...bearer(BORROWER),
@@ -309,7 +343,9 @@ describe('GET /api/events/stream missing payloads', () => {
   });
 
   it('keeps the stream open when the replay query fails', async () => {
-    mockQuery.mockRejectedValue(new Error('db down'));
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ id: 0 }] })
+      .mockRejectedValueOnce(new Error('db down'));
 
     const stream = openStream(`/api/events/stream?borrower=${BORROWER}`, {
       ...bearer(BORROWER),

@@ -144,14 +144,18 @@ export class EventIndexer {
       if (!contractId) {
         throw new Error('contractId is required when using rpcUrl constructor');
       }
-      this.rpc = new SorobanRpc.Server(configOrRpcUrl);
+      this.rpc = new SorobanRpc.Server(configOrRpcUrl, {
+        allowHttp: configOrRpcUrl.startsWith('http://'),
+      });
       this.contractIds = [contractId];
       this.pollIntervalMs = 30_000;
       this.batchSize = 100;
       return;
     }
 
-    this.rpc = new SorobanRpc.Server(configOrRpcUrl.rpcUrl);
+    this.rpc = new SorobanRpc.Server(configOrRpcUrl.rpcUrl, {
+      allowHttp: configOrRpcUrl.rpcUrl.startsWith('http://'),
+    });
     const configuredIds = configOrRpcUrl.contractIds ?? [];
     const configuredFromObjects = (configOrRpcUrl.contractConfigs ?? []).map(
       (config) => config.contractId,
