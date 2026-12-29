@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { WizardStepper } from "./WizardStepper";
 import { StepAmountAsset } from "./StepAmountAsset";
 import { StepRepaymentSchedule } from "./StepRepaymentSchedule";
@@ -57,6 +57,14 @@ export function LoanApplicationWizard({
     creditScore,
     maxAmount,
   });
+
+  useEffect(() => {
+    setWizardData((prev) =>
+      prev.creditScore === creditScore && prev.maxAmount === maxAmount
+        ? prev
+        : { ...prev, creditScore, maxAmount },
+    );
+  }, [creditScore, maxAmount]);
 
   const updateData = (updates: Partial<LoanWizardData>) => {
     setWizardData((prev) => ({ ...prev, ...updates }));
