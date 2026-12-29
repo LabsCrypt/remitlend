@@ -408,5 +408,99 @@
     "cancelledTitle": "Kinansela ang pagbabayad",
     "cancelledMessage": "Kinansela mo ang proseso ng pagbabayad.",
     "cancelledGuidance": "Walang bayad na naisumite. I-update ang halaga at subukan muli."
+  },
+  "RemittancesPage": {
+    "eyebrow": "Mga Padala",
+    "title": "Kasaysayan ng Remittance",
+    "connectPromptTitle": "Kasaysayan ng Remittance",
+    "connectPromptDescription": "Ikonekta ang iyong wallet upang makita ang iyong kasaysayan ng cross-border transfer.",
+    "newRemittance": "Bagong Remittance",
+    "summaryAriaLabel": "Buod ng Estadistika",
+    "stats": {
+      "totalRemitted": "Kabuuang Naipadala",
+      "totalRemittedSub": "{count} nakumpletong transfer sa pahinang ito",
+      "averageAmount": "Karaniwang Halaga",
+      "averageAmountSub": "bawat nakumpletong transfer sa pahinang ito",
+      "transferFrequency": "Dalas ng Pagpapadala",
+      "transferFrequencyValue": "{rate}/buwan",
+      "transferFrequencySub": "karaniwan bawat buwan sa pahinang ito",
+      "creditScoreImpact": "Epekto sa Credit Score",
+      "creditScoreImpactValue": "+{points} pts",
+      "creditScoreImpactSub": "mula sa nakikitang kasaysayan ng remittance"
+    },
+    "filters": {
+      "statusTitle": "Katayuan",
+      "searchPlaceholder": "Maghanap ayon sa tatanggap o currency...",
+      "searchAriaLabel": "Maghanap ng mga remittance",
+      "all": "Lahat",
+      "fromDate": "Mula Petsa",
+      "toDate": "Hanggang Petsa",
+      "minAmount": "Min na Halaga",
+      "maxAmount": "Max na Halaga"
+    },
+    "statuses": {
+      "completed": "Nakumpleto",
+      "pending": "Nakabinbin",
+      "processing": "Pinoproseso",
+      "failed": "Nabigo"
+    },
+    "tableAriaLabel": "Kasaysayan ng remittance",
+    "errorLoading": "Nabigong i-load ang mga remittance. Pakisubukang muli.",
+    "empty": {
+      "filteredTitle": "Walang remittance na tumugma sa iyong mga filter",
+      "filteredDescription": "Walang tumugma sa kasalukuyang paghahanap, petsa, o saklaw ng halaga. Subukang palawakin o i-clear ang mga filter.",
+      "defaultTitle": "Wala pang mga remittance",
+      "defaultDescription": "Lilitaw dito ang iyong mga cross-border transfer kapag nagpadala ka ng iyong unang remittance.",
+      "sendFirst": "Ipadala ang iyong unang remittance"
+    },
+    "columns": {
+      "recipient": "Tatanggap",
+      "amount": "Halaga",
+      "currency": "Currency",
+      "date": "Petsa",
+      "status": "Katayuan"
+    },
+    "paginationSummary": "Ipinapakita ang {count} remittance sa pahina {page}"
+  },
+  "RemittanceForm": {
+    "title": "Magpadala ng Remittance",
+    "recipientLabel": "Address ng Tatanggap",
+    "recipientPlaceholder": "G... (Stellar public key)",
+    "recipientHelper": "Ilagay ang Stellar public key ng tatanggap (56 na character na nagsisimula sa G)",
+    "tokenLabel": "Token",
+    "tokenHelper": "Piliin ang currency para sa remittance",
+    "amountLabel": "Halaga",
+    "amountPlaceholder": "0.00",
+    "amountHelperFallback": "Hanggang {decimals} decimal places ang sinusuportahan.",
+    "requiredField": "Kinakailangang field",
+    "memoLabel": "Memo",
+    "optional": "(opsyonal)",
+    "memoPlaceholder": "Magdagdag ng tala para sa tatanggap (max 28 bytes)",
+    "memoByteCounter": "{count}/28 bytes",
+    "beforeSendingTitle": "Bago magpadala:",
+    "beforeSendingTip1": "Suriing mabuti ang address ng tatanggap",
+    "beforeSendingTip2": "Suriin ang preview ng transaksyon",
+    "beforeSendingTip3": "Kumpirmahin na mayroon kang sapat na balanse",
+    "processing": "Pinoproseso...",
+    "reviewAndSend": "Suriin at Ipadala",
+    "aboutTitle": "Tungkol sa mga Remittance",
+    "aboutPoint1": "Nakakatulong ang mga remittance na buuin ang iyong credit score",
+    "aboutPoint2": "Nakaseguro ang mga pondo sa Stellar blockchain",
+    "aboutPoint3": "Karaniwang nakukumpirma ang mga transaksyon sa loob ng ilang segundo",
+    "errors": {
+      "recipientRequired": "Kinakailangan ang address ng tatanggap",
+      "invalidAddress": "Hindi wastong format ng Stellar address (dapat 56 na character at nagsisimula sa G)",
+      "amountRequired": "Kinakailangan ang halaga",
+      "amountPositive": "Ang halaga ay dapat higit sa 0",
+      "memoTooLong": "Ang memo ay dapat 28 bytes o mas kaunti (limitasyon ng Stellar MEMO_TEXT)"
+    },
+    "toasts": {
+      "validationErrorTitle": "Error sa Pagpapatunay",
+      "validationErrorDescription": "Pakitama ang mga error sa form",
+      "successTitle": "Tagumpay!",
+      "successDescription": "Matagumpay na naipadala ang remittance",
+      "errorTitle": "Error",
+      "sendFailed": "Nabigong ipadala ang remittance"
+    }
   }
 }
