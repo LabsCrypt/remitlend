@@ -84,7 +84,7 @@ export const streamEvents = asyncHandler(async (req: Request, res: Response) => 
            WHERE address = $1
              AND (
                $2::text IS NULL
-               OR id > COALESCE((SELECT id FROM contract_events WHERE event_id = $2), 0)
+               OR id > (SELECT id FROM contract_events WHERE event_id = $2)
              )
            ORDER BY id ASC
            LIMIT $3`,
@@ -110,7 +110,7 @@ export const streamEvents = asyncHandler(async (req: Request, res: Response) => 
            FROM contract_events
            WHERE (
              $1::text IS NULL
-             OR id > COALESCE((SELECT id FROM contract_events WHERE event_id = $1), 0)
+             OR id > (SELECT id FROM contract_events WHERE event_id = $1)
            )
            ORDER BY id ASC
            LIMIT $2`,

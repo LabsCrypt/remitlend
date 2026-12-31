@@ -6,6 +6,10 @@ interface RevealRequestBody {
   reason: string;
 }
 
+// UUIDs and other opaque identifiers. Excludes "/", "." and "%", so an id cannot
+// change which backend path is requested.
+const RECIPIENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const cookieStore = await cookies();
   const sessionToken = cookieStore.get("session")?.value;
@@ -36,6 +40,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   }
 
   const { id } = await params;
+  if (!RECIPIENT_ID_PATTERN.test(id)) {
+    return NextResponse.json({ error: "Invalid recipient id" }, { status: 400 });
+  }
 
   let body: Partial<RevealRequestBody> | null = null;
   try {
@@ -56,7 +63,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
   try {
     const backendRes = await fetch(
-      `${process.env.API_URL ?? "http://localhost:3001"}/recipients/${id}/decrypt`,
+      `${process.env.API_URL ?? "http://localhost:3001"}/recipients/${encodeURIComponent(id)}/decrypt`,
       {
         method: "POST",
         headers: {

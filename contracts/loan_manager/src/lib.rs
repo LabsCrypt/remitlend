@@ -627,11 +627,33 @@ impl LoanManager {
             .checked_add(additional_interest)
             .ok_or(LoanError::AmountTooLarge)?;
 
+        // Interest and late fees share the same outstanding-debt ceiling.
+        // Cap the *new* interest rather than rejecting settlement: otherwise
+        // a high-rate loan could become impossible to repay.
+        let max_total_debt = loan
+            .amount
+            .checked_mul(Self::MAX_PENALTY_MULTIPLIER)
+            .ok_or(LoanError::AmountTooLarge)?;
+        let current_total_debt = remaining_principal
+            .checked_add(loan.accrued_interest)
+            .and_then(|value| value.checked_add(loan.accrued_late_fee))
+            .ok_or(LoanError::AmountTooLarge)?;
+        let available_interest = max_total_debt.saturating_sub(current_total_debt);
+        let charged_interest = total_accrued_delta.min(available_interest);
         loan.accrued_interest = loan
             .accrued_interest
-            .checked_add(total_accrued_delta)
+            .checked_add(charged_interest)
             .ok_or(LoanError::AmountTooLarge)?;
-        loan.interest_residual = final_residual;
+        // Discard fractional carry once the cap is reached, so later accrual
+        // windows cannot collect interest that was previously capped.
+        let charged_residual = if charged_interest < total_accrued_delta
+            || charged_interest == available_interest
+        {
+            0
+        } else {
+            final_residual
+        };
+        loan.interest_residual = charged_residual;
         loan.last_interest_ledger = current_ledger;
 
         if settle {
@@ -643,8 +665,8 @@ impl LoanManager {
                 loan_id,
                 index_after,
                 index_delta,
-                total_accrued_delta,
-                final_residual,
+                charged_interest,
+                charged_residual,
             );
             Self::advance_borrow_index(env, current_ledger)?;
         }
@@ -1554,6 +1576,16 @@ impl LoanManager {
         if term_ledgers == 0 {
             return Err(LoanError::InvalidTerm);
         }
+        // Validate both date calculations before checking liquidity or mutating
+        // state. Invalid terms must fail deterministically even in an empty pool.
+        let due_date = env
+            .ledger()
+            .sequence()
+            .checked_add(term_ledgers)
+            .ok_or(LoanError::InvalidTerm)?;
+        let grace_end = due_date
+            .checked_add(Self::grace_period_ledgers(&env))
+            .ok_or(LoanError::InvalidTerm)?;
 
         // Cross-contract READ for liquidity check — still in the CHECKS phase.
         //
@@ -1574,12 +1606,9 @@ impl LoanManager {
 
         loan.status = LoanStatus::Approved;
         loan.term_ledgers = term_ledgers;
-        loan.due_date = env.ledger().sequence() + term_ledgers;
+        loan.due_date = due_date;
         loan.last_interest_ledger = env.ledger().sequence();
-        loan.last_late_fee_ledger = loan
-            .due_date
-            .checked_add(Self::grace_period_ledgers(&env))
-            .expect("grace period overflow");
+        loan.last_late_fee_ledger = grace_end;
         Self::adjust_total_outstanding(&env, &token, transfer_amount);
 
         // Commit state before any cross-contract call (CEI pattern).
@@ -2207,7 +2236,31 @@ impl LoanManager {
         };
 
         let unpaid_principal = Self::remaining_principal(&loan);
-        Self::apply_debt_recovery(&mut loan, debt_repaid);
+
+        let (principal_payment, interest_payment, late_fee_payment) =
+            Self::proportional_repayment_split(&loan, debt_repaid);
+
+        loan.interest_paid = loan
+            .interest_paid
+            .checked_add(interest_payment)
+            .expect("interest paid overflow");
+        loan.accrued_interest = loan
+            .accrued_interest
+            .checked_sub(interest_payment)
+            .expect("accrued interest underflow");
+        loan.late_fee_paid = loan
+            .late_fee_paid
+            .checked_add(late_fee_payment)
+            .expect("late fee paid overflow");
+        loan.accrued_late_fee = loan
+            .accrued_late_fee
+            .checked_sub(late_fee_payment)
+            .expect("accrued late fee underflow");
+        loan.principal_paid = loan
+            .principal_paid
+            .checked_add(principal_payment)
+            .expect("principal paid overflow");
+
         loan.status = LoanStatus::Liquidated;
         loan.collateral_amount = 0;
 
@@ -2224,24 +2277,37 @@ impl LoanManager {
 
         let nft_contract = Self::nft_contract(&env);
         let nft_client = NftClient::new(&env, &nft_contract);
-        nft_client.decrease_score(
-            &loan.borrower,
-            &Self::DEFAULT_SCORE_PENALTY_POINTS,
-            &Some(env.current_contract_address()),
-        );
-        nft_client.record_default(&loan.borrower, &Some(env.current_contract_address()));
+
+        let record_default = collateral_amount < total_debt;
+        if record_default {
+            nft_client.decrease_score(
+                &loan.borrower,
+                &Self::DEFAULT_SCORE_PENALTY_POINTS,
+                &Some(env.current_contract_address()),
+            );
+            nft_client.record_default(&loan.borrower, &Some(env.current_contract.address()));
+        }
 
         let lending_pool: Address = env
             .storage()
             .instance()
             .get(&DataKey::LendingPool)
             .expect("lending pool not set");
-        let token_client = TokenClient::new(&env, &token);
 
-        if debt_repaid > 0 {
-            token_client.transfer(&env.current_contract_address(), &lending_pool, &debt_repaid);
+        if principal_payment > 0 {
+            let token_client = TokenClient::new(&env, &token);
+            token_client.transfer(&env.current_contract_address(), &lending_pool, &principal_payment);
+        }
+        let yield_amount = interest_payment + late_fee_payment;
+        if yield_amount > 0 {
+            PoolClient::new(&env, &lending_pool).distribute_yield(
+                &env.current_contract_address(),
+                &token,
+                &yield_amount,
+            );
         }
         if liquidator_bonus > 0 {
+            let token_client = TokenClient::new(&env, &token);
             token_client.transfer(
                 &env.current_contract_address(),
                 &liquidator,
@@ -2249,6 +2315,7 @@ impl LoanManager {
             );
         }
         if borrower_refund > 0 {
+            let token_client = TokenClient::new(&env, &token);
             token_client.transfer(
                 &env.current_contract_address(),
                 &loan.borrower,
@@ -2256,7 +2323,7 @@ impl LoanManager {
             );
         }
 
-        let principal_recovered = debt_repaid.min(unpaid_principal);
+        let principal_recovered = principal_payment.min(unpaid_principal);
         let bad_debt = unpaid_principal.saturating_sub(principal_recovered);
         Self::record_pool_loss(&env, &token, bad_debt);
 
@@ -2265,7 +2332,7 @@ impl LoanManager {
             loan_id,
             loan.borrower,
             liquidator,
-            debt_repaid,
+            principal_payment,
             liquidator_bonus,
             borrower_refund,
         );

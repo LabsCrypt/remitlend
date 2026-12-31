@@ -73,7 +73,7 @@ const initialState: UserState = {
 export const useUserStore = create<UserStore>()(
   devtools(
     persist(
-      (set) => ({
+      (set, get) => ({
         ...initialState,
 
         setUser: (user) =>
@@ -93,7 +93,10 @@ export const useUserStore = create<UserStore>()(
         setAuthToken: (authToken) => set({ authToken }, false, "user/setAuthToken"),
 
         updateUser: (partial) => {
-          if (partial.kycVerified) {
+          // Only reward the false -> true KYC transition, so repeated updates or
+          // profile syncs carrying `kycVerified: true` don't re-award XP.
+          const currentUser = get().user;
+          if (partial.kycVerified && currentUser && !currentUser.kycVerified) {
             useGamificationStore.getState().addXP(30, "Profile completion");
           }
           set(

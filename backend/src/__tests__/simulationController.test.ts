@@ -18,6 +18,13 @@ jest.unstable_mockModule('../services/sorobanService.js', () => ({
   },
 }));
 
+jest.unstable_mockModule('../services/cacheService.js', () => ({
+  cacheService: {
+    get: jest.fn<() => Promise<null>>().mockResolvedValue(null),
+    set: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
+  },
+}));
+
 const { simulatePayment, getRemittanceHistory } =
   await import('../controllers/simulationController.js');
 
@@ -123,7 +130,9 @@ describe('getRemittanceHistory', () => {
 
     expect(json).toHaveBeenCalledWith(
       expect.objectContaining({
-        history: [expect.objectContaining({ amount: expectedAmount, status: 'Completed' })],
+        data: expect.objectContaining({
+          history: [expect.objectContaining({ amount: expectedAmount, status: 'Completed' })],
+        }),
       }),
     );
   });
@@ -149,7 +158,11 @@ describe('getRemittanceHistory', () => {
     await flush();
 
     expect(next).not.toHaveBeenCalled();
-    expect(json).toHaveBeenCalledWith(expect.objectContaining({ streak: 1 }));
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ streak: 1 }),
+      }),
+    );
   });
 
   it('rejects a stroop amount with a genuine fractional part instead of truncating it', async () => {

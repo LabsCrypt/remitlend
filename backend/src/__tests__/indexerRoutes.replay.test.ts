@@ -140,7 +140,7 @@ describe('GET /api/indexer/status checkpoints', () => {
         return {
           rows: [
             {
-              last_indexed_ledger: 4200,
+              last_ledger: 4200,
               last_indexed_cursor: '4200-1',
               updated_at: '2026-10-01T00:00:00.000Z',
             },
@@ -171,7 +171,7 @@ describe('GET /api/indexer/status checkpoints', () => {
         return {
           rows: [
             {
-              last_indexed_ledger: 4200,
+              last_ledger: 4200,
               last_indexed_cursor: '4200-1',
               updated_at: '2026-10-01T00:00:00.000Z',
             },
@@ -196,7 +196,7 @@ describe('GET /api/indexer/status checkpoints', () => {
       success: true,
       data: {
         lastIndexedLedger: 4200,
-        lastIndexedCursor: '4200-1',
+        lastIndexedCursor: null,
         lastUpdated: '2026-10-01T00:00:00.000Z',
         totalEvents: 5,
         eventsByType: { LoanRequested: 3, LoanRepaid: 2 },
@@ -210,7 +210,7 @@ describe('GET /api/indexer/status checkpoints', () => {
         return {
           rows: [
             {
-              last_indexed_ledger: 1,
+              last_ledger: 1,
               last_indexed_cursor: null,
               updated_at: '2020-01-01T00:00:00Z',
             },
@@ -388,8 +388,8 @@ describe('GET /api/indexer/events/borrower/:borrower replay', () => {
       .get(`/api/indexer/events/borrower/${BORROWER}?cursor=not-a-cursor`)
       .set(bearer(BORROWER));
 
-    expect(res.status).toBe(500);
-    expect(res.body).toEqual({ success: false, message: 'Failed to get borrower events' });
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ success: false });
     expect(pageQueries()).toHaveLength(0);
   });
 
@@ -400,8 +400,8 @@ describe('GET /api/indexer/events/borrower/:borrower replay', () => {
       .get(`/api/indexer/events/borrower/${BORROWER}?snapshot_seq=abc`)
       .set(bearer(BORROWER));
 
-    expect(res.status).toBe(500);
-    expect(res.body).toEqual({ success: false, message: 'Failed to get borrower events' });
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ success: false });
   });
 
   it('requires a JWT', async () => {

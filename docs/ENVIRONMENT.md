@@ -137,12 +137,16 @@ stricter rate limit (10 requests/minute/IP) to prevent abuse.
 
 ## Contracts / Scripts (`contracts/`, `scripts/`)
 
-| Variable                     | Dev | Staging | Prod | Default                               | Description                                | Source              |
-| ---------------------------- | --- | ------- | ---- | ------------------------------------- | ------------------------------------------ | ------------------- |
-| `SOROBAN_RPC_URL`            | ✓   | ✓       | ✓    | `https://soroban-testnet.stellar.org` | RPC URL for contract deployment            | `scripts/deploy.ts` |
-| `SOROBAN_NETWORK_PASSPHRASE` | ✓   | ✓       | ✓    | `Test SDF Network ; September 2015`   | Network passphrase for contract operations | `scripts/deploy.ts` |
-| `SOROBAN_ACCOUNT`            | ✓   | ✓       | ✓    | —                                     | Deployer account secret key                | `scripts/deploy.ts` |
-| `DEPLOY_CONFIG_PATH`         | —   | ✓       | ✓    | `scripts/deploy-config.json`          | Path to deploy configuration               | `scripts/deploy.ts` |
+Read by `scripts/deploy.ts` (`resolveDeploySettings`). The network itself is the first argument (`npm run deploy -- testnet`), and the rest of its settings (admin, token, WASM paths) come from the deploy config file.
+
+| Variable                     | Dev | Staging | Prod | Default                                                | Description                                                                                                   | Source              |
+| ---------------------------- | --- | ------- | ---- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `SECRET_KEY`                 | ✓   | ✓       | ✓    | —                                                      | Deployer account secret key (`S…`), the only signer. Required                                                 | `scripts/deploy.ts` |
+| `DEPLOY_CONFIG_PATH`         | —   | ✓       | ✓    | `scripts/deploy-config.json`                           | Path to the deploy config, relative to the working directory. WASM paths inside it are relative to the file   | `scripts/deploy.ts` |
+| `SOROBAN_RPC_URL`            | —   | ✓       | ✓    | The network's `rpcUrl` in the deploy config            | Overrides the RPC URL used for deployment                                                                     | `scripts/deploy.ts` |
+| `SOROBAN_NETWORK_PASSPHRASE` | —   | ✓       | ✓    | The network's `networkPassphrase` in the deploy config | Overrides the network passphrase used to sign deployment transactions                                         | `scripts/deploy.ts` |
+
+`SOROBAN_ACCOUNT` is not read by any script; use `SECRET_KEY`.
 
 ---
 

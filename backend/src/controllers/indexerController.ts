@@ -19,6 +19,8 @@ import { parseCappedLimit } from '../utils/queryHelpers.js';
 import { getStellarRpcUrl } from '../config/stellar.js';
 import { isPrivateHost } from '../utils/webhookUrlSecurity.js';
 import { cacheService } from '../services/cacheService.js';
+import { asyncHandler } from '../utils/asyncHandler.js';
+import { AppError } from '../errors/AppError.js';
 import logger from '../utils/logger.js';
 
 // `/status` is polled by operators and monitoring. The two aggregates below
@@ -200,8 +202,8 @@ const decodeQuarantinedRawEvent = (row: QuarantineEventRow): SorobanRawEvent | n
 export const getIndexerStatus = async (_req: Request, res: Response) => {
   try {
     const result = await query(
-      'SELECT last_indexed_ledger, last_indexed_cursor, updated_at FROM indexer_state ORDER BY id DESC LIMIT 1',
-      [],
+      'SELECT last_ledger, updated_at FROM indexer_state WHERE contract = $1 LIMIT 1',
+      [process.env.LOAN_MANAGER_CONTRACT_ID ?? 'default'],
     );
 
     if (result.rows.length === 0) {
@@ -217,8 +219,8 @@ export const getIndexerStatus = async (_req: Request, res: Response) => {
     return res.json({
       success: true,
       data: {
-        lastIndexedLedger: state.last_indexed_ledger,
-        lastIndexedCursor: state.last_indexed_cursor,
+        lastIndexedLedger: Number(state.last_ledger),
+        lastIndexedCursor: null,
         lastUpdated: state.updated_at,
         totalEvents,
         eventsByType,
@@ -236,363 +238,308 @@ export const getIndexerStatus = async (_req: Request, res: Response) => {
 /**
  * Get loan events for a specific borrower
  */
-export const getBorrowerEvents = async (req: Request, res: Response) => {
-  try {
-    const borrowerParam = req.params.borrower;
-    const borrower = Array.isArray(borrowerParam) ? borrowerParam[0] : borrowerParam;
-    if (!borrower) {
-      return res.status(400).json({
-        success: false,
-        message: 'Borrower is required',
-      });
-    }
-
-    // Parse keyset pagination params
-    const snapshotSeq = typeof req.query.snapshot_seq === 'string' ? req.query.snapshot_seq : null;
-    const cursorStr = typeof req.query.cursor === 'string' ? req.query.cursor : null;
-    const limitParam = typeof req.query.limit === 'string' ? req.query.limit : null;
-
-    const {
-      snapshotSeq: parsedSnapshotSeq,
-      cursor: parsedCursor,
-      limit,
-    } = parseKeysetParams(snapshotSeq, cursorStr, limitParam);
-
-    // Decode cursor if provided
-    let decodedCursor = null;
-    if (parsedCursor) {
-      decodedCursor = decodeCursor(parsedCursor);
-    }
-
-    // Apply additional filters
-    const { params: filterParams, whereClause: filterClause } = buildEventFilters(
-      req,
-      [borrower],
-      'WHERE address = $1',
-    );
-
-    // Build keyset clause for pagination
-    const params = [...filterParams];
-    let whereClause = filterClause;
-
-    // Pin snapshot on first request or use provided one
-    let actualSnapshotSeq = parsedSnapshotSeq;
-    if (actualSnapshotSeq === BigInt(0)) {
-      // First page: pin the current max seq
-      const maxSeqResult = await query('SELECT MAX(seq) as max_seq FROM contract_events', []);
-      actualSnapshotSeq = BigInt(maxSeqResult.rows[0]?.max_seq ?? 0);
-    }
-
-    // Add snapshot constraint
-    params.push(actualSnapshotSeq.toString());
-    const snapshotClause = `seq <= $${params.length}`;
-    whereClause += whereClause.includes('WHERE')
-      ? ` AND ${snapshotClause}`
-      : ` WHERE ${snapshotClause}`;
-
-    // Add keyset constraint
-    if (decodedCursor) {
-      params.push(decodedCursor.createdAt.toISOString());
-      params.push(decodedCursor.createdAt.toISOString());
-      params.push(decodedCursor.seq.toString());
-      const keysetClause = `(created_at < $${params.length - 2} OR (created_at = $${params.length - 1} AND seq < $${params.length}))`;
-      whereClause += ` AND ${keysetClause}`;
-    }
-
-    params.push(limit + 1);
-
-    const queryText = `
-      SELECT event_id, event_type, loan_id, address, amount,
-             ledger, ledger_closed_at, tx_hash, created_at, id, seq
-      FROM contract_events
-      ${whereClause}
-      ORDER BY created_at DESC, seq DESC
-      LIMIT $${params.length}
-    `;
-
-    logger.debug('getBorrowerEvents keyset query', {
-      queryText,
-      queryParams: params,
-    });
-
-    const result = await query(queryText, params);
-    const hasNext = result.rows.length > limit;
-    const events = hasNext ? result.rows.slice(0, limit) : result.rows;
-
-    let nextCursor: string | null = null;
-    if (hasNext && events.length > 0) {
-      const lastEvent = events[events.length - 1];
-      nextCursor = encodeCursor(new Date(lastEvent.created_at), BigInt(lastEvent.seq));
-    }
-
-    // Count total at snapshot for stable pagination
-    const countParams = [...filterParams];
-    countParams.push(actualSnapshotSeq.toString());
-    const countWhereClause =
-      filterClause +
-      (filterClause.includes('WHERE')
-        ? ` AND seq <= $${countParams.length}`
-        : ` WHERE seq <= $${countParams.length}`);
-
-    const totalResult = await query(
-      `SELECT COUNT(*) as count FROM contract_events ${countWhereClause}`,
-      countParams,
-    );
-    const totalAtSnapshot = Number.parseInt(totalResult.rows[0].count, 10);
-
-    return res.json({
-      success: true,
-      data: {
-        address: borrower,
-        items: events,
-      },
-      page: {
-        next_cursor: nextCursor,
-        snapshot_seq: actualSnapshotSeq.toString(),
-        total_at_snapshot: totalAtSnapshot,
-        limit,
-      },
-    });
-  } catch (error) {
-    logger.withContext().error('Failed to get borrower events', { error });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to get borrower events',
-    });
+export const getBorrowerEvents = asyncHandler(async (req: Request, res: Response) => {
+  const borrowerParam = req.params.borrower;
+  const borrower = Array.isArray(borrowerParam) ? borrowerParam[0] : borrowerParam;
+  if (!borrower) {
+    throw AppError.badRequest('Borrower is required');
   }
-};
+
+  const snapshotSeq = typeof req.query.snapshot_seq === 'string' ? req.query.snapshot_seq : null;
+  const cursorStr = typeof req.query.cursor === 'string' ? req.query.cursor : null;
+  const limitParam = typeof req.query.limit === 'string' ? req.query.limit : null;
+
+  const {
+    snapshotSeq: parsedSnapshotSeq,
+    cursor: parsedCursor,
+    limit,
+  } = parseKeysetParams(snapshotSeq, cursorStr, limitParam);
+
+  let decodedCursor = null;
+  if (parsedCursor) {
+    decodedCursor = decodeCursor(parsedCursor);
+  }
+
+  const { params: filterParams, whereClause: filterClause } = buildEventFilters(
+    req,
+    [borrower],
+    'WHERE address = $1',
+  );
+
+  const params = [...filterParams];
+  let whereClause = filterClause;
+
+  let actualSnapshotSeq = parsedSnapshotSeq;
+  if (actualSnapshotSeq === BigInt(0)) {
+    const maxSeqResult = await query('SELECT MAX(seq) as max_seq FROM contract_events', []);
+    actualSnapshotSeq = BigInt(maxSeqResult.rows[0]?.max_seq ?? 0);
+  }
+
+  params.push(actualSnapshotSeq.toString());
+  const snapshotClause = `seq <= $${params.length}`;
+  whereClause += whereClause.includes('WHERE')
+    ? ` AND ${snapshotClause}`
+    : ` WHERE ${snapshotClause}`;
+
+  if (decodedCursor) {
+    params.push(decodedCursor.createdAt.toISOString());
+    params.push(decodedCursor.createdAt.toISOString());
+    params.push(decodedCursor.seq.toString());
+    const keysetClause = `(created_at < $${params.length - 2} OR (created_at = $${params.length - 1} AND seq < $${params.length}))`;
+    whereClause += ` AND ${keysetClause}`;
+  }
+
+  params.push(limit + 1);
+
+  const queryText = `
+    SELECT event_id, event_type, loan_id, address, amount,
+           ledger, ledger_closed_at, tx_hash, created_at, id, seq
+    FROM contract_events
+    ${whereClause}
+    ORDER BY created_at DESC, seq DESC
+    LIMIT $${params.length}
+  `;
+
+  logger.debug('getBorrowerEvents keyset query', {
+    queryText,
+    queryParams: params,
+  });
+
+  const result = await query(queryText, params);
+  const hasNext = result.rows.length > limit;
+  const events = hasNext ? result.rows.slice(0, limit) : result.rows;
+
+  let nextCursor: string | null = null;
+  if (hasNext && events.length > 0) {
+    const lastEvent = events[events.length - 1];
+    nextCursor = encodeCursor(new Date(lastEvent.created_at), BigInt(lastEvent.seq));
+  }
+
+  const countParams = [...filterParams];
+  countParams.push(actualSnapshotSeq.toString());
+  const countWhereClause =
+    filterClause +
+    (filterClause.includes('WHERE')
+      ? ` AND seq <= $${countParams.length}`
+      : ` WHERE seq <= $${countParams.length}`);
+
+  const totalResult = await query(
+    `SELECT COUNT(*) as count FROM contract_events ${countWhereClause}`,
+    countParams,
+  );
+  const totalAtSnapshot = Number.parseInt(totalResult.rows[0].count, 10);
+
+  res.json({
+    success: true,
+    data: {
+      address: borrower,
+      items: events,
+    },
+    page: {
+      next_cursor: nextCursor,
+      snapshot_seq: actualSnapshotSeq.toString(),
+      total_at_snapshot: totalAtSnapshot,
+      limit,
+    },
+  });
+});
 
 /**
  * Get events for a specific loan
  */
-export const getLoanEvents = async (req: Request, res: Response) => {
-  try {
-    const loanIdParam = req.params.loanId;
-    const loanId = Array.isArray(loanIdParam) ? loanIdParam[0] : loanIdParam;
-    const snapshotSeq = typeof req.query.snapshot_seq === 'string' ? req.query.snapshot_seq : null;
-    const cursorStr = typeof req.query.cursor === 'string' ? req.query.cursor : null;
-    const limitParam = typeof req.query.limit === 'string' ? req.query.limit : null;
+export const getLoanEvents = asyncHandler(async (req: Request, res: Response) => {
+  const loanIdParam = req.params.loanId;
+  const loanId = Array.isArray(loanIdParam) ? loanIdParam[0] : loanIdParam;
+  const snapshotSeq = typeof req.query.snapshot_seq === 'string' ? req.query.snapshot_seq : null;
+  const cursorStr = typeof req.query.cursor === 'string' ? req.query.cursor : null;
+  const limitParam = typeof req.query.limit === 'string' ? req.query.limit : null;
 
-    if (!loanId) {
-      return res.status(400).json({
-        success: false,
-        message: 'Loan ID is required',
-      });
-    }
-
-    const {
-      snapshotSeq: parsedSnapshotSeq,
-      cursor: parsedCursor,
-      limit,
-    } = parseKeysetParams(snapshotSeq, cursorStr, limitParam);
-
-    // Decode cursor if provided
-    let decodedCursor = null;
-    if (parsedCursor) {
-      decodedCursor = decodeCursor(parsedCursor);
-    }
-
-    // Apply additional filters
-    const { params: filterParams, whereClause: filterClause } = buildEventFilters(
-      req,
-      [loanId],
-      'WHERE loan_id = $1',
-    );
-
-    // Build keyset clause for pagination
-    const params = [...filterParams];
-    let whereClause = filterClause;
-
-    // Pin snapshot on first request or use provided one
-    let actualSnapshotSeq = parsedSnapshotSeq;
-    if (actualSnapshotSeq === BigInt(0)) {
-      // First page: pin the current max seq
-      const maxSeqResult = await query('SELECT MAX(seq) as max_seq FROM contract_events', []);
-      actualSnapshotSeq = BigInt(maxSeqResult.rows[0]?.max_seq ?? 0);
-    }
-
-    // Add snapshot constraint
-    params.push(actualSnapshotSeq.toString());
-    const snapshotClause = `seq <= $${params.length}`;
-    whereClause += whereClause.includes('WHERE')
-      ? ` AND ${snapshotClause}`
-      : ` WHERE ${snapshotClause}`;
-
-    // Add keyset constraint
-    if (decodedCursor) {
-      params.push(decodedCursor.createdAt.toISOString());
-      params.push(decodedCursor.createdAt.toISOString());
-      params.push(decodedCursor.seq.toString());
-      const keysetClause = `(created_at < $${params.length - 2} OR (created_at = $${params.length - 1} AND seq < $${params.length}))`;
-      whereClause += ` AND ${keysetClause}`;
-    }
-
-    params.push(limit + 1);
-
-    const queryText = `
-      SELECT event_id, event_type, loan_id, address, amount,
-             ledger, ledger_closed_at, tx_hash, created_at, id, seq
-      FROM contract_events
-      ${whereClause}
-      ORDER BY created_at DESC, seq DESC
-      LIMIT $${params.length}
-    `;
-
-    const result = await query(queryText, params);
-    const hasNext = result.rows.length > limit;
-    const events = hasNext ? result.rows.slice(0, limit) : result.rows;
-
-    let nextCursor: string | null = null;
-    if (hasNext && events.length > 0) {
-      const lastEvent = events[events.length - 1];
-      nextCursor = encodeCursor(new Date(lastEvent.created_at), BigInt(lastEvent.seq));
-    }
-
-    // Count total at snapshot for stable pagination
-    const countParams = [...filterParams];
-    countParams.push(actualSnapshotSeq.toString());
-    const countWhereClause =
-      filterClause +
-      (filterClause.includes('WHERE')
-        ? ` AND seq <= $${countParams.length}`
-        : ` WHERE seq <= $${countParams.length}`);
-
-    const totalResult = await query(
-      `SELECT COUNT(*) as count FROM contract_events ${countWhereClause}`,
-      countParams,
-    );
-    const totalAtSnapshot = Number.parseInt(totalResult.rows[0].count, 10);
-
-    return res.json({
-      success: true,
-      data: {
-        loanId: Number.parseInt(loanId, 10),
-        items: events,
-      },
-      page: {
-        next_cursor: nextCursor,
-        snapshot_seq: actualSnapshotSeq.toString(),
-        total_at_snapshot: totalAtSnapshot,
-        limit,
-      },
-    });
-  } catch (error) {
-    logger.withContext().error('Failed to get loan events', { error });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to get loan events',
-    });
+  if (!loanId) {
+    throw AppError.badRequest('Loan ID is required');
   }
-};
+
+  const {
+    snapshotSeq: parsedSnapshotSeq,
+    cursor: parsedCursor,
+    limit,
+  } = parseKeysetParams(snapshotSeq, cursorStr, limitParam);
+
+  let decodedCursor = null;
+  if (parsedCursor) {
+    decodedCursor = decodeCursor(parsedCursor);
+  }
+
+  const { params: filterParams, whereClause: filterClause } = buildEventFilters(
+    req,
+    [loanId],
+    'WHERE loan_id = $1',
+  );
+
+  const params = [...filterParams];
+  let whereClause = filterClause;
+
+  let actualSnapshotSeq = parsedSnapshotSeq;
+  if (actualSnapshotSeq === BigInt(0)) {
+    const maxSeqResult = await query('SELECT MAX(seq) as max_seq FROM contract_events', []);
+    actualSnapshotSeq = BigInt(maxSeqResult.rows[0]?.max_seq ?? 0);
+  }
+
+  params.push(actualSnapshotSeq.toString());
+  const snapshotClause = `seq <= $${params.length}`;
+  whereClause += whereClause.includes('WHERE')
+    ? ` AND ${snapshotClause}`
+    : ` WHERE ${snapshotClause}`;
+
+  if (decodedCursor) {
+    params.push(decodedCursor.createdAt.toISOString());
+    params.push(decodedCursor.createdAt.toISOString());
+    params.push(decodedCursor.seq.toString());
+    const keysetClause = `(created_at < $${params.length - 2} OR (created_at = $${params.length - 1} AND seq < $${params.length}))`;
+    whereClause += ` AND ${keysetClause}`;
+  }
+
+  params.push(limit + 1);
+
+  const queryText = `
+    SELECT event_id, event_type, loan_id, address, amount,
+           ledger, ledger_closed_at, tx_hash, created_at, id, seq
+    FROM contract_events
+    ${whereClause}
+    ORDER BY created_at DESC, seq DESC
+    LIMIT $${params.length}
+  `;
+
+  const result = await query(queryText, params);
+  const hasNext = result.rows.length > limit;
+  const events = hasNext ? result.rows.slice(0, limit) : result.rows;
+
+  let nextCursor: string | null = null;
+  if (hasNext && events.length > 0) {
+    const lastEvent = events[events.length - 1];
+    nextCursor = encodeCursor(new Date(lastEvent.created_at), BigInt(lastEvent.seq));
+  }
+
+  const countParams = [...filterParams];
+  countParams.push(actualSnapshotSeq.toString());
+  const countWhereClause =
+    filterClause +
+    (filterClause.includes('WHERE')
+      ? ` AND seq <= $${countParams.length}`
+      : ` WHERE seq <= $${countParams.length}`);
+
+  const totalResult = await query(
+    `SELECT COUNT(*) as count FROM contract_events ${countWhereClause}`,
+    countParams,
+  );
+  const totalAtSnapshot = Number.parseInt(totalResult.rows[0].count, 10);
+
+  res.json({
+    success: true,
+    data: {
+      loanId: Number.parseInt(loanId, 10),
+      items: events,
+    },
+    page: {
+      next_cursor: nextCursor,
+      snapshot_seq: actualSnapshotSeq.toString(),
+      total_at_snapshot: totalAtSnapshot,
+      limit,
+    },
+  });
+});
 
 /**
  * Get recent events
  */
-export const getRecentEvents = async (req: Request, res: Response) => {
-  try {
-    const snapshotSeq = typeof req.query.snapshot_seq === 'string' ? req.query.snapshot_seq : null;
-    const cursorStr = typeof req.query.cursor === 'string' ? req.query.cursor : null;
-    const limitParam = typeof req.query.limit === 'string' ? req.query.limit : null;
+export const getRecentEvents = asyncHandler(async (req: Request, res: Response) => {
+  const snapshotSeq = typeof req.query.snapshot_seq === 'string' ? req.query.snapshot_seq : null;
+  const cursorStr = typeof req.query.cursor === 'string' ? req.query.cursor : null;
+  const limitParam = typeof req.query.limit === 'string' ? req.query.limit : null;
 
-    const {
-      snapshotSeq: parsedSnapshotSeq,
-      cursor: parsedCursor,
-      limit,
-    } = parseKeysetParams(snapshotSeq, cursorStr, limitParam);
+  const {
+    snapshotSeq: parsedSnapshotSeq,
+    cursor: parsedCursor,
+    limit,
+  } = parseKeysetParams(snapshotSeq, cursorStr, limitParam);
 
-    // Decode cursor if provided
-    let decodedCursor = null;
-    if (parsedCursor) {
-      decodedCursor = decodeCursor(parsedCursor);
-    }
-
-    // Apply additional filters
-    const { params: filterParams, whereClause: filterClause } = buildEventFilters(req, [], '');
-
-    // Build keyset clause for pagination
-    const params = [...filterParams];
-    let whereClause = filterClause;
-
-    // Pin snapshot on first request or use provided one
-    let actualSnapshotSeq = parsedSnapshotSeq;
-    if (actualSnapshotSeq === BigInt(0)) {
-      // First page: pin the current max seq
-      const maxSeqResult = await query('SELECT MAX(seq) as max_seq FROM contract_events', []);
-      actualSnapshotSeq = BigInt(maxSeqResult.rows[0]?.max_seq ?? 0);
-    }
-
-    // Add snapshot constraint
-    params.push(actualSnapshotSeq.toString());
-    const snapshotClause = `seq <= $${params.length}`;
-    whereClause += whereClause.includes('WHERE')
-      ? ` AND ${snapshotClause}`
-      : ` WHERE ${snapshotClause}`;
-
-    // Add keyset constraint
-    if (decodedCursor) {
-      params.push(decodedCursor.createdAt.toISOString());
-      params.push(decodedCursor.createdAt.toISOString());
-      params.push(decodedCursor.seq.toString());
-      const keysetClause = `(created_at < $${params.length - 2} OR (created_at = $${params.length - 1} AND seq < $${params.length}))`;
-      whereClause += ` AND ${keysetClause}`;
-    }
-
-    params.push(limit + 1);
-
-    const queryText = `
-      SELECT event_id, event_type, loan_id, address, amount,
-             ledger, ledger_closed_at, tx_hash, created_at, id, seq
-      FROM contract_events
-      ${whereClause}
-      ORDER BY created_at DESC, seq DESC
-      LIMIT $${params.length}
-    `;
-
-    const result = await query(queryText, params);
-    const hasNext = result.rows.length > limit;
-    const events = hasNext ? result.rows.slice(0, limit) : result.rows;
-
-    let nextCursor: string | null = null;
-    if (hasNext && events.length > 0) {
-      const lastEvent = events[events.length - 1];
-      nextCursor = encodeCursor(new Date(lastEvent.created_at), BigInt(lastEvent.seq));
-    }
-
-    // Count total at snapshot for stable pagination
-    const countParams = [...filterParams];
-    countParams.push(actualSnapshotSeq.toString());
-    const countWhereClause =
-      filterClause +
-      (filterClause.includes('WHERE')
-        ? ` AND seq <= $${countParams.length}`
-        : ` WHERE seq <= $${countParams.length}`);
-
-    const totalResult = await query(
-      `SELECT COUNT(*) as count FROM contract_events ${countWhereClause}`,
-      countParams,
-    );
-    const totalAtSnapshot = Number.parseInt(totalResult.rows[0].count, 10);
-
-    res.json({
-      success: true,
-      data: {
-        items: events,
-      },
-      page: {
-        next_cursor: nextCursor,
-        snapshot_seq: actualSnapshotSeq.toString(),
-        total_at_snapshot: totalAtSnapshot,
-        limit,
-      },
-    });
-  } catch (error) {
-    logger.withContext().error('Failed to get recent events', { error });
-    res.status(500).json({
-      success: false,
-      message: 'Failed to get recent events',
-    });
+  let decodedCursor = null;
+  if (parsedCursor) {
+    decodedCursor = decodeCursor(parsedCursor);
   }
-};
+
+  const { params: filterParams, whereClause: filterClause } = buildEventFilters(req, [], '');
+
+  const params = [...filterParams];
+  let whereClause = filterClause;
+
+  let actualSnapshotSeq = parsedSnapshotSeq;
+  if (actualSnapshotSeq === BigInt(0)) {
+    const maxSeqResult = await query('SELECT MAX(seq) as max_seq FROM contract_events', []);
+    actualSnapshotSeq = BigInt(maxSeqResult.rows[0]?.max_seq ?? 0);
+  }
+
+  params.push(actualSnapshotSeq.toString());
+  const snapshotClause = `seq <= $${params.length}`;
+  whereClause += whereClause.includes('WHERE')
+    ? ` AND ${snapshotClause}`
+    : ` WHERE ${snapshotClause}`;
+
+  if (decodedCursor) {
+    params.push(decodedCursor.createdAt.toISOString());
+    params.push(decodedCursor.createdAt.toISOString());
+    params.push(decodedCursor.seq.toString());
+    const keysetClause = `(created_at < $${params.length - 2} OR (created_at = $${params.length - 1} AND seq < $${params.length}))`;
+    whereClause += ` AND ${keysetClause}`;
+  }
+
+  params.push(limit + 1);
+
+  const queryText = `
+    SELECT event_id, event_type, loan_id, address, amount,
+           ledger, ledger_closed_at, tx_hash, created_at, id, seq
+    FROM contract_events
+    ${whereClause}
+    ORDER BY created_at DESC, seq DESC
+    LIMIT $${params.length}
+  `;
+
+  const result = await query(queryText, params);
+  const hasNext = result.rows.length > limit;
+  const events = hasNext ? result.rows.slice(0, limit) : result.rows;
+
+  let nextCursor: string | null = null;
+  if (hasNext && events.length > 0) {
+    const lastEvent = events[events.length - 1];
+    nextCursor = encodeCursor(new Date(lastEvent.created_at), BigInt(lastEvent.seq));
+  }
+
+  const countParams = [...filterParams];
+  countParams.push(actualSnapshotSeq.toString());
+  const countWhereClause =
+    filterClause +
+    (filterClause.includes('WHERE')
+      ? ` AND seq <= $${countParams.length}`
+      : ` WHERE seq <= $${countParams.length}`);
+
+  const totalResult = await query(
+    `SELECT COUNT(*) as count FROM contract_events ${countWhereClause}`,
+    countParams,
+  );
+  const totalAtSnapshot = Number.parseInt(totalResult.rows[0].count, 10);
+
+  res.json({
+    success: true,
+    data: {
+      items: events,
+    },
+    page: {
+      next_cursor: nextCursor,
+      snapshot_seq: actualSnapshotSeq.toString(),
+      total_at_snapshot: totalAtSnapshot,
+      limit,
+    },
+  });
+});
 
 export const listWebhookSubscriptions = async (_req: Request, res: Response) => {
   try {
@@ -613,345 +560,252 @@ export const listWebhookSubscriptions = async (_req: Request, res: Response) => 
   }
 };
 
-export const createWebhookSubscription = async (req: Request, res: Response) => {
-  try {
-    const { callbackUrl, eventTypes, secret } = req.body as {
-      callbackUrl?: string;
-      eventTypes?: string[];
-      secret?: string;
-    };
+export const createWebhookSubscription = asyncHandler(async (req: Request, res: Response) => {
+  const { callbackUrl, eventTypes, secret } = req.body as {
+    callbackUrl?: string;
+    eventTypes?: string[];
+    secret?: string;
+  };
 
-    if (!callbackUrl) {
-      return res.status(400).json({
-        success: false,
-        message: 'callbackUrl is required',
-      });
-    }
-
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(callbackUrl);
-    } catch {
-      return res.status(400).json({
-        success: false,
-        message: 'callbackUrl must be a valid URL',
-      });
-    }
-
-    if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
-      return res.status(400).json({
-        success: false,
-        message: 'callbackUrl must use http or https',
-      });
-    }
-
-    if (await isPrivateHost(parsedUrl.hostname)) {
-      return res.status(400).json({
-        success: false,
-        message: 'callbackUrl must not target a private, loopback, or link-local address',
-      });
-    }
-
-    const normalizedEventTypes = Array.isArray(eventTypes)
-      ? eventTypes.filter((eventType): eventType is WebhookEventType =>
-          SUPPORTED_WEBHOOK_EVENT_TYPES.includes(eventType as WebhookEventType),
-        )
-      : [];
-
-    if (normalizedEventTypes.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: `eventTypes must include at least one of: ${SUPPORTED_WEBHOOK_EVENT_TYPES.join(', ')}`,
-      });
-    }
-
-    const subscription = await webhookService.registerSubscription(
-      secret
-        ? {
-            callbackUrl,
-            eventTypes: normalizedEventTypes,
-            secret,
-          }
-        : {
-            callbackUrl,
-            eventTypes: normalizedEventTypes,
-          },
-    );
-
-    return res.status(201).json({
-      success: true,
-      data: {
-        subscription,
-      },
-    });
-  } catch (error) {
-    logger.withContext().error('Failed to create webhook subscription', { error });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to create webhook subscription',
-    });
+  if (!callbackUrl) {
+    throw AppError.badRequest('callbackUrl is required');
   }
-};
 
-export const deleteWebhookSubscription = async (req: Request, res: Response) => {
+  let parsedUrl: URL;
   try {
-    const subscriptionId = Number(req.params.id ?? req.params.subscriptionId);
-
-    if (!Number.isInteger(subscriptionId) || subscriptionId <= 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'subscriptionId must be a positive integer',
-      });
-    }
-
-    const deleted = await webhookService.deleteSubscription(subscriptionId);
-    if (!deleted) {
-      return res.status(404).json({
-        success: false,
-        message: 'Webhook subscription not found',
-      });
-    }
-
-    return res.json({
-      success: true,
-      message: 'Webhook subscription deleted',
-    });
-  } catch (error) {
-    logger.withContext().error('Failed to delete webhook subscription', { error });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to delete webhook subscription',
-    });
+    parsedUrl = new URL(callbackUrl);
+  } catch {
+    throw AppError.badRequest('callbackUrl must be a valid URL');
   }
-};
 
-export const getWebhookDeliveries = async (req: Request, res: Response) => {
-  try {
-    const subscriptionId = Number(req.params.id ?? req.params.subscriptionId);
-    const limit = parseCappedLimit(req, 50);
-
-    if (!Number.isInteger(subscriptionId) || subscriptionId <= 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'subscription id must be a positive integer',
-      });
-    }
-
-    const deliveries = await webhookService.getSubscriptionDeliveries(subscriptionId, limit);
-
-    return res.json({
-      success: true,
-      data: {
-        subscriptionId,
-        deliveries,
-      },
-    });
-  } catch (error) {
-    logger.withContext().error('Failed to fetch webhook deliveries', { error });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to fetch webhook deliveries',
-    });
+  if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+    throw AppError.badRequest('callbackUrl must use http or https');
   }
-};
 
-export const reindexLedgerRange = async (req: Request, res: Response) => {
-  try {
-    const fromLedger = Number(req.query.fromLedger);
-    const toLedger = Number(req.query.toLedger);
-
-    if (!Number.isInteger(fromLedger) || !Number.isInteger(toLedger)) {
-      return res.status(400).json({
-        success: false,
-        message: 'fromLedger and toLedger must be integers',
-      });
-    }
-
-    if (fromLedger <= 0 || toLedger <= 0 || fromLedger > toLedger) {
-      return res.status(400).json({
-        success: false,
-        message: 'Ledger range is invalid',
-      });
-    }
-
-    const maxRange = Number(process.env.REINDEX_MAX_RANGE ?? 25000);
-    const requestedRange = toLedger - fromLedger + 1;
-    if (requestedRange > maxRange) {
-      return res.status(400).json({
-        success: false,
-        message: `Requested range exceeds maximum of ${maxRange} ledgers`,
-      });
-    }
-
-    let indexer: EventIndexer;
-    try {
-      indexer = buildIndexerFromConfig();
-    } catch (error) {
-      logger.withContext().error('Failed to initialize indexer for reindex', { error });
-      return res.status(500).json({
-        success: false,
-        message: 'Indexer is not configured',
-      });
-    }
-
-    const result = await indexer.reindexRange(fromLedger, toLedger);
-
-    return res.json({
-      success: true,
-      data: result,
-    });
-  } catch (error) {
-    logger.withContext().error('Failed to reindex ledger range', { error });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to reindex ledger range',
-    });
+  if (await isPrivateHost(parsedUrl.hostname)) {
+    throw AppError.badRequest('callbackUrl must not target a private, loopback, or link-local address');
   }
-};
 
-export const listQuarantinedEvents = async (req: Request, res: Response) => {
+  const normalizedEventTypes = Array.isArray(eventTypes)
+    ? eventTypes.filter((eventType): eventType is WebhookEventType =>
+        SUPPORTED_WEBHOOK_EVENT_TYPES.includes(eventType as WebhookEventType),
+      )
+    : [];
+
+  if (normalizedEventTypes.length === 0) {
+    throw AppError.badRequest(`eventTypes must include at least one of: ${SUPPORTED_WEBHOOK_EVENT_TYPES.join(', ')}`);
+  }
+
+  const subscription = await webhookService.registerSubscription(
+    secret
+      ? {
+          callbackUrl,
+          eventTypes: normalizedEventTypes,
+          secret,
+        }
+      : {
+          callbackUrl,
+          eventTypes: normalizedEventTypes,
+        },
+  );
+
+  res.status(201).json({
+    success: true,
+    data: {
+      subscription,
+    },
+  });
+});
+
+export const deleteWebhookSubscription = asyncHandler(async (req: Request, res: Response) => {
+  const subscriptionId = Number(req.params.id ?? req.params.subscriptionId);
+
+  if (!Number.isInteger(subscriptionId) || subscriptionId <= 0) {
+    throw AppError.badRequest('subscriptionId must be a positive integer');
+  }
+
+  const deleted = await webhookService.deleteSubscription(subscriptionId);
+  if (!deleted) {
+    throw AppError.notFound('Webhook subscription not found');
+  }
+
+  res.json({
+    success: true,
+    message: 'Webhook subscription deleted',
+  });
+});
+
+export const getWebhookDeliveries = asyncHandler(async (req: Request, res: Response) => {
+  const subscriptionId = Number(req.params.id ?? req.params.subscriptionId);
+  const limit = parseCappedLimit(req, 50);
+
+  if (!Number.isInteger(subscriptionId) || subscriptionId <= 0) {
+    throw AppError.badRequest('subscription id must be a positive integer');
+  }
+
+  const deliveries = await webhookService.getSubscriptionDeliveries(subscriptionId, limit);
+
+  res.json({
+    success: true,
+    data: {
+      subscriptionId,
+      deliveries,
+    },
+  });
+});
+
+export const reindexLedgerRange = asyncHandler(async (req: Request, res: Response) => {
+  const fromLedger = Number(req.query.fromLedger);
+  const toLedger = Number(req.query.toLedger);
+
+  if (!Number.isInteger(fromLedger) || !Number.isInteger(toLedger)) {
+    throw AppError.badRequest('fromLedger and toLedger must be integers');
+  }
+
+  if (fromLedger <= 0 || toLedger <= 0 || fromLedger > toLedger) {
+    throw AppError.badRequest('Ledger range is invalid');
+  }
+
+  const maxRange = Number(process.env.REINDEX_MAX_RANGE ?? 25000);
+  const requestedRange = toLedger - fromLedger + 1;
+  if (requestedRange > maxRange) {
+    throw AppError.badRequest(`Requested range exceeds maximum of ${maxRange} ledgers`);
+  }
+
+  let indexer: EventIndexer;
   try {
-    const { limit, cursor } = parseCursorQueryParams(req);
-    const cursorValue = cursor ? Number.parseInt(cursor, 10) : null;
+    indexer = buildIndexerFromConfig();
+  } catch (error) {
+    logger.withContext().error('Failed to initialize indexer for reindex', { error });
+    throw AppError.internal('Indexer is not configured');
+  }
 
-    if (cursor && (!Number.isInteger(cursorValue) || (cursorValue ?? 0) <= 0)) {
-      return res.status(400).json({
-        success: false,
-        message: 'cursor must be a positive integer',
-      });
-    }
+  const result = await indexer.reindexRange(fromLedger, toLedger);
 
-    const [result, countResult] = await Promise.all([
-      query(
-        `SELECT id, event_id, ledger, tx_hash, contract_id, raw_xdr, error_message, quarantined_at
+  res.json({
+    success: true,
+    data: result,
+  });
+});
+
+export const listQuarantinedEvents = asyncHandler(async (req: Request, res: Response) => {
+  const { limit, cursor } = parseCursorQueryParams(req);
+  const cursorValue = cursor ? Number.parseInt(cursor, 10) : null;
+
+  if (cursor && (!Number.isInteger(cursorValue) || (cursorValue ?? 0) <= 0)) {
+    throw AppError.badRequest('cursor must be a positive integer');
+  }
+
+  const [result, countResult] = await Promise.all([
+    query(
+      `SELECT id, event_id, ledger, tx_hash, contract_id, raw_xdr, error_message, quarantined_at
+       FROM quarantine_events
+       WHERE ($1::int IS NULL OR id > $1)
+       ORDER BY id ASC
+       LIMIT $2`,
+      [cursorValue, limit + 1],
+    ),
+    query('SELECT COUNT(*)::int AS count FROM quarantine_events', []),
+  ]);
+
+  const hasNext = result.rows.length > limit;
+  const events = hasNext ? result.rows.slice(0, limit) : result.rows;
+  const lastEvent = events.length > 0 ? events[events.length - 1] : undefined;
+  const nextCursor = hasNext && lastEvent ? String(lastEvent.id) : null;
+
+  const response = createCursorPaginatedResponse(
+    {
+      events,
+    },
+    Number(countResult.rows[0]?.count ?? 0),
+    limit,
+    events.length,
+    nextCursor,
+    Boolean(cursor),
+  );
+
+  res.json(response);
+});
+
+export const reprocessQuarantinedEvents = asyncHandler(async (req: Request, res: Response) => {
+  const { ids, limit } = req.body as {
+    ids?: unknown;
+    limit?: unknown;
+  };
+
+  const parsedIds = Array.isArray(ids)
+    ? ids.filter((id): id is number => Number.isInteger(id) && id > 0)
+    : undefined;
+
+  if (Array.isArray(ids) && (!parsedIds || parsedIds.length !== ids.length)) {
+    throw AppError.badRequest('ids must be an array of positive integers');
+  }
+
+  const parsedLimit =
+    typeof limit === 'number' && Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 50;
+
+  const rowsResult =
+    parsedIds && parsedIds.length > 0
+      ? await query(
+          `SELECT id, event_id, ledger, tx_hash, contract_id, raw_xdr, error_message, quarantined_at
          FROM quarantine_events
-         WHERE ($1::int IS NULL OR id > $1)
+         WHERE id = ANY($1::int[])
+         ORDER BY id ASC`,
+          [parsedIds],
+        )
+      : await query(
+          `SELECT id, event_id, ledger, tx_hash, contract_id, raw_xdr, error_message, quarantined_at
+         FROM quarantine_events
          ORDER BY id ASC
-         LIMIT $2`,
-        [cursorValue, limit + 1],
-      ),
-      query('SELECT COUNT(*)::int AS count FROM quarantine_events', []),
-    ]);
+         LIMIT $1`,
+          [parsedLimit],
+        );
 
-    const hasNext = result.rows.length > limit;
-    const events = hasNext ? result.rows.slice(0, limit) : result.rows;
-    const lastEvent = events.length > 0 ? events[events.length - 1] : undefined;
-    const nextCursor = hasNext && lastEvent ? String(lastEvent.id) : null;
+  const rows = rowsResult.rows as QuarantineEventRow[];
 
-    const response = createCursorPaginatedResponse(
-      {
-        events,
-      },
-      Number(countResult.rows[0]?.count ?? 0),
-      limit,
-      events.length,
-      nextCursor,
-      Boolean(cursor),
-    );
-
-    return res.json(response);
-  } catch (error) {
-    logger.withContext().error('Failed to list quarantined events', { error });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to list quarantined events',
-    });
-  }
-};
-
-export const reprocessQuarantinedEvents = async (req: Request, res: Response) => {
+  let indexer: EventIndexer;
   try {
-    const { ids, limit } = req.body as {
-      ids?: unknown;
-      limit?: unknown;
-    };
+    indexer = buildIndexerFromConfig();
+  } catch (error) {
+    logger.withContext().error('Failed to initialize indexer for quarantine reprocess', {
+      error,
+    });
+    throw AppError.internal('Indexer is not configured');
+  }
 
-    const parsedIds = Array.isArray(ids)
-      ? ids.filter((id): id is number => Number.isInteger(id) && id > 0)
-      : undefined;
+  let deleted = 0;
+  let failed = 0;
 
-    if (Array.isArray(ids) && (!parsedIds || parsedIds.length !== ids.length)) {
-      return res.status(400).json({
-        success: false,
-        message: 'ids must be an array of positive integers',
-      });
-    }
-
-    const parsedLimit =
-      typeof limit === 'number' && Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 50;
-
-    const rowsResult =
-      parsedIds && parsedIds.length > 0
-        ? await query(
-            `SELECT id, event_id, ledger, tx_hash, contract_id, raw_xdr, error_message, quarantined_at
-           FROM quarantine_events
-           WHERE id = ANY($1::int[])
-           ORDER BY id ASC`,
-            [parsedIds],
-          )
-        : await query(
-            `SELECT id, event_id, ledger, tx_hash, contract_id, raw_xdr, error_message, quarantined_at
-           FROM quarantine_events
-           ORDER BY id ASC
-           LIMIT $1`,
-            [parsedLimit],
-          );
-
-    const rows = rowsResult.rows as QuarantineEventRow[];
-
-    let indexer: EventIndexer;
+  for (const row of rows) {
     try {
-      indexer = buildIndexerFromConfig();
+      const rawEvent = decodeQuarantinedRawEvent(row);
+      if (!rawEvent || !indexer.isEventParseable(rawEvent)) {
+        failed += 1;
+        continue;
+      }
+
+      await indexer.ingestRawEvents([rawEvent]);
+      await query('DELETE FROM quarantine_events WHERE id = $1', [row.id]);
+      deleted += 1;
     } catch (error) {
-      logger.withContext().error('Failed to initialize indexer for quarantine reprocess', {
+      failed += 1;
+      logger.withContext().warn('Failed to reprocess quarantined event', {
+        quarantineId: row.id,
+        eventId: row.event_id,
         error,
       });
-      return res.status(500).json({
-        success: false,
-        message: 'Indexer is not configured',
-      });
     }
-
-    let deleted = 0;
-    let failed = 0;
-
-    for (const row of rows) {
-      try {
-        const rawEvent = decodeQuarantinedRawEvent(row);
-        if (!rawEvent || !indexer.isEventParseable(rawEvent)) {
-          failed += 1;
-          continue;
-        }
-
-        await indexer.ingestRawEvents([rawEvent]);
-        await query('DELETE FROM quarantine_events WHERE id = $1', [row.id]);
-        deleted += 1;
-      } catch (error) {
-        failed += 1;
-        logger.withContext().warn('Failed to reprocess quarantined event', {
-          quarantineId: row.id,
-          eventId: row.event_id,
-          error,
-        });
-      }
-    }
-
-    const remainingResult = await query('SELECT COUNT(*)::int AS count FROM quarantine_events', []);
-
-    return res.json({
-      success: true,
-      data: {
-        requested: rows.length,
-        reprocessed: deleted,
-        failed,
-        remaining: Number(remainingResult.rows[0]?.count ?? 0),
-      },
-    });
-  } catch (error) {
-    logger.withContext().error('Failed to reprocess quarantined events', { error });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to reprocess quarantined events',
-    });
   }
-};
+
+  const remainingResult = await query('SELECT COUNT(*)::int AS count FROM quarantine_events', []);
+
+  res.json({
+    success: true,
+    data: {
+      requested: rows.length,
+      reprocessed: deleted,
+      failed,
+      remaining: Number(remainingResult.rows[0]?.count ?? 0),
+    },
+  });
+});

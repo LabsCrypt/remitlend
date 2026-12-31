@@ -725,13 +725,23 @@ pub struct PendingUpgrade {
 **Remittance NFT Contract**:
 - `mint`: Only admin or authorized minter (initializes metadata for borrower)
 - `update_score`, `apply_score_delta`, `decrease_score`: Only admin or authorized minters
-- `record_default`, `clear_default`, `seize_collateral`: Only Loan Manager contract
+- `record_default`, `clear_default`, `seize_collateral`, `reverse_default`: Only Loan Manager contract
 - `burn`: Only admin or authorized minters
 - `transfer`: Token owner (guarded against active loans in Loan Manager and transfer cooldown)
 - `authorize_minter`, `revoke_minter`: Only contract admin
 - `set_loan_manager`: Only contract admin
 - `pause`, `unpause`: Only contract admin
 - `set_admin`, `propose_admin`, `accept_admin`: Two-step admin handover
+- `initialize`: Deployer, once (fails with `AlreadyInitialized` after the first call)
+- `upgrade`, `migrate`: Only contract admin
+- `admin_remint`, `approve_remint`: Only contract admin
+- `update_metadata_uri`, `update_history_hash`: Only admin or authorized minters
+- `set_min_repayment_amount`, `set_default_burn_threshold`: Only contract admin
+- `version`, `get_admin`, `get_proposed_admin`, `get_loan_manager`, `is_paused`: Anyone (read-only)
+- `is_authorized_minter`, `get_authorized_minters`: Anyone (read-only)
+- `get_score`, `get_score_history`, `get_metadata`, `get_metadata_uri`, `get_recipient_commitment`: Anyone (read-only)
+- `get_min_repayment_amount`, `get_default_burn_threshold`, `get_default_count`, `is_seized`: Anyone (read-only)
+- `get_transfer_cooldown_remaining`, `is_remint_approved`: Anyone (read-only)
 
 **Loan Manager Contract**:
 - `request_loan`: Only borrower (score >= min_score)
@@ -745,16 +755,40 @@ pub struct PendingUpgrade {
 - `refinance_loan`, `extend_loan`: Borrower / Admin
 - `pause`, `unpause`: Only contract admin
 - `set_interest_rate`, `set_min_score`, `set_max_loan_amount`: Only contract admin
+- `initialize`: Deployer, once (fails with `AlreadyInitialized` after the first call)
+- `upgrade`, `migrate`: Only contract admin
+- `propose_admin`, `set_admin`: Only current admin; `accept_admin`: Only the proposed admin (two-step handover)
+- `purge_loan`, `reverse_default`: Only contract admin
+- `set_late_fee_rate`, `set_liquidation_threshold`, `set_liquidation_bonus_bps`: Only contract admin
+- `set_grace_period_ledgers`, `set_default_window_ledgers`, `set_min_repayment_amount`, `set_max_loans_per_borrower`: Only contract admin
+- `set_rate_oracle`, `set_min_rate_bps`, `set_max_rate_bps`: Only contract admin
+- `set_default_term`, `set_min_term_ledgers`, `set_max_term_ledgers`: Only contract admin
+- `version`, `get_admin`, `get_proposed_admin`, `is_paused`, `get_paused_at_ledger`: Anyone (read-only)
+- `get_loan`, `get_loan_status`, `get_collateral`, `get_loan_health`, `is_liquidatable`: Anyone (read-only)
+- `borrow_index`, `loan_index`, `loan_index_origin`, `get_borrower_loans`, `get_borrower_loan_count`, `get_total_loans`, `get_total_outstanding`: Anyone (read-only)
+- `get_lending_pool`, `get_nft_contract`, `get_token`, `get_rate_oracle`: Anyone (read-only)
+- `get_min_score`, `get_interest_rate`, `get_max_loan_amount`, `get_min_repayment_amount`, `get_max_loans_per_borrower`: Anyone (read-only)
+- `get_late_fee_rate`, `get_liquidation_threshold`, `get_liquidation_bonus_bps`, `get_grace_period_ledgers`, `get_default_window_ledgers`: Anyone (read-only)
+- `get_min_rate_bps`, `get_max_rate_bps`, `get_default_term`, `get_min_term_ledgers`, `get_max_term_ledgers`: Anyone (read-only)
 
 **Lending Pool Contract**:
 - `deposit`: Any lender
 - `withdraw`: Only depositor (subject to withdrawal cooldown and available idle liquidity)
 - `disburse_loan`: Only authorized Loan Manager contract
 - `adjust_outstanding`: Only authorized Loan Manager contract
+- `record_loss`, `record_recovery`: Only authorized Loan Manager contract
 - `distribute_yield`: Yield distributor or contract admin
 - `emergency_withdraw`: Depositor during emergency pause
 - `pause`, `unpause`: Only contract admin
 - `set_loan_manager`, `set_max_pool_size`, `set_withdrawal_cooldown`: Only contract admin
+- `initialize`: Deployer, once (fails with `AlreadyInitialized` after the first call)
+- `upgrade`: Only contract admin
+- `propose_admin`, `set_admin`: Only current admin; `accept_admin`: Only the proposed admin (two-step handover)
+- `version`, `get_admin`, `get_proposed_admin`, `get_loan_manager`, `is_paused`: Anyone (read-only)
+- `get_max_pool_size`, `get_withdrawal_cooldown`, `pool_balance`, `get_pool_stats`, `get_total_outstanding`: Anyone (read-only)
+- `get_total_deposits`, `get_total_shares`, `get_share_price`, `get_depositor_count`, `get_total_yield_distributed`: Anyone (read-only)
+- `get_deposit`, `get_shares`, `get_depositor_yield`, `get_withdrawal_available_at`, `get_withdraw_cooldown_left`: Anyone (read-only)
+- `preview_deposit`, `preview_redeem`: Anyone (read-only quote)
 
 **Multisig Governance Contract**:
 - `initialize`: Initial contract admin
@@ -762,9 +796,16 @@ pub struct PendingUpgrade {
 - `approve_transfer`, `approve_upgrade`: Registered multi-sig signers (idempotent)
 - `finalize_admin_transfer`: Anyone once quorum threshold and timelock are satisfied
 - `cancel_admin_transfer`: Proposer or signers
+- `cancel_upgrade`: Only the governance contract's admin
 - `emergency_cancel_proposal`: Signers or admin
 - `expire_proposal`: Anyone after proposal time-to-live expires
+- `expire_upgrade`: Anyone after upgrade proposal time-to-live expires
 - `execute`: Multi-sig dispatcher once approved
+- `upgrade`: Only the governance contract's admin
+- `accept_target_admins`: Only the governance contract's admin (accepts the admin role on every target after a finalized transfer)
+- `version`, `get_admin`, `get_current_admin`, `get_targets`, `get_signers`, `get_threshold`: Anyone (read-only)
+- `get_pending`, `get_pending_transfer`, `get_pending_upgrade`, `has_pending_transfer`, `get_approval_count`, `has_approved`: Anyone (read-only)
+- `get_timelock_remaining`, `get_proposal_count`: Anyone (read-only)
 
 ## Security Model
 

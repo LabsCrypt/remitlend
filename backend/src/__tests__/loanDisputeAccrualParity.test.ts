@@ -158,7 +158,7 @@ beforeEach(() => {
       return rows([]);
     }
     if (sql.includes('indexer_state')) {
-      return rows([{ last_indexed_ledger: CURRENT_LEDGER }]);
+      return rows([{ last_ledger: CURRENT_LEDGER }]);
     }
     if (sql.includes('SELECT address FROM contract_events')) {
       return rows([{ address: BORROWER }]);
@@ -226,6 +226,8 @@ describe('disputed-loan accrued interest parity across loan endpoints', () => {
 
     expect(borrowerListSql).toContain('dispute_freeze_ledger');
     expect(borrowerListSql).toContain("d.status = 'open'");
-    expect(borrowerListSql).toContain('COALESCE(dispute_freeze_ledger, $2)');
+    // The freeze ledger is resolved in SQL and applied by the windowed replay
+    // in the controller, not by a whole-term interest formula in the query.
+    expect(borrowerListSql).not.toContain('COALESCE(dispute_freeze_ledger, $2)');
   });
 });

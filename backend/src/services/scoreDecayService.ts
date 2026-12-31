@@ -3,6 +3,8 @@
 
 import { query } from '../db/connection.js';
 import { SCORES_TABLE } from '../db/scoresTable.js';
+import { cacheService } from './cacheService.js';
+import { CacheKeys } from '../utils/cacheKeys.js';
 
 const DECAY_PER_MONTH = 5;
 const MIN_SCORE = 300; // Adjust as needed
@@ -52,10 +54,12 @@ export async function applyScoreDecay(borrower: InactiveBorrower) {
   if (monthsToDecay <= 0) return borrower.score;
 
   const decay = monthsToDecay * DECAY_PER_MONTH;
-  const newScore = Math.max(MIN_SCORE, borrower.score - decay);
-  await query(
-    `UPDATE ${SCORES_TABLE.tableName} SET ${SCORES_TABLE.columns.score} = $1, ${SCORES_TABLE.columns.lastDecayedAt} = $2, ${SCORES_TABLE.columns.updatedAt} = CURRENT_TIMESTAMP WHERE ${SCORES_TABLE.columns.borrower} = $3`,
-    [newScore, now.toISOString(), borrower.borrower],
+  const result = await query(
+    `UPDATE ${SCORES_TABLE.tableName} SET ${SCORES_TABLE.columns.score} = GREATEST($1, ${SCORES_TABLE.columns.score} - $2), ${SCORES_TABLE.columns.lastDecayedAt} = $3, ${SCORES_TABLE.columns.updatedAt} = CURRENT_TIMESTAMP WHERE ${SCORES_TABLE.columns.borrower} = $4 RETURNING ${SCORES_TABLE.columns.score}`,
+    [MIN_SCORE, decay, now.toISOString(), borrower.borrower],
   );
-  return newScore;
+
+  await cacheService.delete(CacheKeys.scoreBreakdown(borrower.borrower));
+
+  return result.rows[0]?.score ?? borrower.score;
 }

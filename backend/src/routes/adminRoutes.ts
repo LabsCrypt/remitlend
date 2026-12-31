@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { requireApiKey } from '../middleware/auth.js';
 import { requireJwtAuth, requireRoles } from '../middleware/jwtAuth.js';
 import { strictRateLimiter } from '../middleware/rateLimiter.js';
-import { validateBody, validateQuery } from '../middleware/validation.js';
+import { validateBody, validateQuery, validateParams } from '../middleware/validation.js';
 import { getAuditLogsQuerySchema } from '../schemas/auditLogSchemas.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { auditLog } from '../middleware/auditLog.js';
@@ -31,6 +31,14 @@ import { listAuditLogs } from '../controllers/authController.js';
 
 const router = Router();
 
+const loanIdParamSchema = z.object({
+  loanId: z.coerce.number().int().positive('loanId must be a positive integer'),
+});
+
+const disputeIdParamSchema = z.object({
+  disputeId: z.coerce.number().int().positive('disputeId must be a positive integer'),
+});
+
 router.get(
   '/audit-logs',
   requireJwtAuth,
@@ -43,6 +51,8 @@ router.post(
   '/loans/:loanId/build-reject',
   requireJwtAuth,
   requireRoles('admin'),
+  validateParams(loanIdParamSchema),
+  strictRateLimiter,
   auditLog,
   buildRejectLoanTx,
 );
@@ -100,17 +110,19 @@ router.get('/loan-disputes', requireApiKey('admin:disputes'), listLoanDisputes);
 router.post(
   '/loan-disputes/:disputeId/resolve',
   requireApiKey('admin:disputes'),
+  validateParams(disputeIdParamSchema),
   strictRateLimiter,
   auditLog,
   resolveLoanDispute,
 );
 // New admin JWT-protected endpoints
 router.get('/disputes', requireJwtAuth, requireRoles('admin'), listLoanDisputes);
-router.get('/disputes/:disputeId', requireJwtAuth, requireRoles('admin'), getLoanDispute);
+router.get('/disputes/:disputeId', requireJwtAuth, requireRoles('admin'), validateParams(disputeIdParamSchema), getLoanDispute);
 router.post(
   '/disputes/:disputeId/resolve',
   requireJwtAuth,
   requireRoles('admin'),
+  validateParams(disputeIdParamSchema),
   strictRateLimiter,
   auditLog,
   resolveLoanDispute,
@@ -119,6 +131,7 @@ router.post(
   '/disputes/:disputeId/reject',
   requireJwtAuth,
   requireRoles('admin'),
+  validateParams(disputeIdParamSchema),
   strictRateLimiter,
   auditLog,
   rejectLoanDispute,

@@ -5,7 +5,15 @@ const mockQuery = jest.fn<(sql: string, params?: unknown[]) => Promise<QueryResu
 
 jest.unstable_mockModule('../../db/connection.js', () => ({
   withAdvisoryLock: async (_key: string, fn: () => Promise<unknown>) => fn(),
+  withTransaction: async (fn: (client: { query: typeof mockQuery }) => Promise<unknown>) =>
+    fn({ query: mockQuery }),
   query: mockQuery,
+}));
+
+jest.unstable_mockModule('../cacheService.js', () => ({
+  cacheService: {
+    delete: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
+  },
 }));
 
 const { getInactiveBorrowers, applyScoreDecay } = await import('../scoreDecayService.js');
@@ -58,6 +66,7 @@ describe('scoreDecayService', () => {
         score: 700,
         last_activity: ninetyDaysAgo.toISOString(),
       };
+      mockQuery.mockResolvedValueOnce({ rows: [{ score: 685 }], rowCount: 1 });
       const newScore = await applyScoreDecay(borrower);
 
       // 90 days => floor(90/30) = 3 => max(1, 3) = 3 => decay = 3 * 5 = 15
@@ -85,6 +94,7 @@ describe('scoreDecayService', () => {
         score: 304,
         last_activity: new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString(),
       };
+      mockQuery.mockResolvedValueOnce({ rows: [{ score: 300 }], rowCount: 1 });
       const newScore = await applyScoreDecay(borrower);
 
       // 304 - 5 = 299, floored to 300
@@ -97,6 +107,7 @@ describe('scoreDecayService', () => {
         score: 200,
         last_activity: new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString(),
       };
+      mockQuery.mockResolvedValueOnce({ rows: [{ score: 300 }], rowCount: 1 });
       const newScore = await applyScoreDecay(borrower);
 
       // max(300, 200 - 5) = 300
@@ -126,9 +137,9 @@ describe('scoreDecayService', () => {
           };
         }
         if (sql.includes('UPDATE scores')) {
-          dbRow.score = params![0] as number;
-          dbRow.last_decayed_at = params![1] as string;
-          return { rows: [], rowCount: 1 };
+          dbRow.score = Math.max(params![0] as number, dbRow.score - (params![1] as number));
+          dbRow.last_decayed_at = params![2] as string;
+          return { rows: [{ score: dbRow.score }], rowCount: 1 };
         }
         return { rows: [], rowCount: 0 };
       });
@@ -172,9 +183,9 @@ describe('scoreDecayService', () => {
           };
         }
         if (sql.includes('UPDATE scores')) {
-          dbRow.score = params![0] as number;
-          dbRow.last_decayed_at = params![1] as string;
-          return { rows: [], rowCount: 1 };
+          dbRow.score = Math.max(params![0] as number, dbRow.score - (params![1] as number));
+          dbRow.last_decayed_at = params![2] as string;
+          return { rows: [{ score: dbRow.score }], rowCount: 1 };
         }
         return { rows: [], rowCount: 0 };
       });
@@ -218,6 +229,7 @@ describe('scoreDecayService', () => {
     });
 
     it('applies exactly one month of decay at the exact 30-day cutoff', async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [{ score: 695 }], rowCount: 1 });
       const score = await applyScoreDecay({
         borrower: 'boundary-exact',
         score: 700,
@@ -226,7 +238,7 @@ describe('scoreDecayService', () => {
 
       expect(score).toBe(695);
       expect(mockQuery).toHaveBeenCalledTimes(1);
-      expect(mockQuery.mock.calls[0]![1]).toEqual([695, NOW.toISOString(), 'boundary-exact']);
+      expect(mockQuery.mock.calls[0]![1]).toEqual([300, 5, NOW.toISOString(), 'boundary-exact']);
     });
 
     it('does not decay one millisecond before the 30-day cutoff', async () => {
@@ -241,6 +253,7 @@ describe('scoreDecayService', () => {
     });
 
     it('still applies one month one millisecond after the cutoff', async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [{ score: 695 }], rowCount: 1 });
       const score = await applyScoreDecay({
         borrower: 'boundary-after',
         score: 700,
@@ -251,6 +264,7 @@ describe('scoreDecayService', () => {
     });
 
     it('applies two months at the exact 60-day cutoff', async () => {
+      mockQuery.mockResolvedValueOnce({ rows: [{ score: 690 }], rowCount: 1 });
       const score = await applyScoreDecay({
         borrower: 'boundary-two-months',
         score: 700,
@@ -258,12 +272,21 @@ describe('scoreDecayService', () => {
       });
 
       expect(score).toBe(690);
-      expect(mockQuery.mock.calls[0]![1]![0]).toBe(690);
+      expect(mockQuery.mock.calls[0]![1]).toEqual([
+        300,
+        10,
+        NOW.toISOString(),
+        'boundary-two-months',
+      ]);
     });
 
     it('decays identically for the same instant expressed in different timezones', async () => {
       const lastActivityInstant = NOW.getTime() - MONTH_MS;
 
+      mockQuery
+        .mockResolvedValueOnce({ rows: [{ score: 695 }], rowCount: 1 })
+        .mockResolvedValueOnce({ rows: [{ score: 695 }], rowCount: 1 })
+        .mockResolvedValueOnce({ rows: [{ score: 695 }], rowCount: 1 });
       const fromUtc = await applyScoreDecay({
         borrower: 'tz-utc',
         score: 700,
@@ -304,6 +327,7 @@ describe('scoreDecayService', () => {
       const lastActivity = new Date(NOW.getTime() - 3 * MONTH_MS).toISOString();
       const lastDecayedAt = new Date(NOW.getTime() - MONTH_MS).toISOString();
 
+      mockQuery.mockResolvedValueOnce({ rows: [{ score: 695 }], rowCount: 1 });
       const score = await applyScoreDecay({
         borrower: 'boundary-baseline',
         score: 700,
@@ -313,13 +337,19 @@ describe('scoreDecayService', () => {
 
       // 3 months inactive - 2 months already decayed = 1 month pending.
       expect(score).toBe(695);
-      expect(mockQuery.mock.calls[0]![1]![0]).toBe(695);
+      expect(mockQuery.mock.calls[0]![1]).toEqual([
+        300,
+        5,
+        NOW.toISOString(),
+        'boundary-baseline',
+      ]);
     });
 
     it('ignores a last_decayed_at that predates the latest activity', async () => {
       const lastActivity = new Date(NOW.getTime() - 2 * MONTH_MS).toISOString();
       const staleDecay = new Date(NOW.getTime() - 5 * MONTH_MS).toISOString();
 
+      mockQuery.mockResolvedValueOnce({ rows: [{ score: 690 }], rowCount: 1 });
       const score = await applyScoreDecay({
         borrower: 'boundary-stale-decay',
         score: 700,
@@ -351,8 +381,9 @@ describe('scoreDecayService', () => {
 
       mockQuery.mockImplementation(async (sql: string, params?: unknown[]) => {
         if (sql.includes('UPDATE scores')) {
-          dbRow.score = params![0] as number;
-          dbRow.last_decayed_at = params![1] as string;
+          dbRow.score = Math.max(params![0] as number, dbRow.score - (params![1] as number));
+          dbRow.last_decayed_at = params![2] as string;
+          return { rows: [{ score: dbRow.score }], rowCount: 1 };
         }
         return { rows: [], rowCount: 1 };
       });
@@ -385,8 +416,9 @@ describe('scoreDecayService', () => {
 
       mockQuery.mockImplementation(async (sql: string, params?: unknown[]) => {
         if (sql.includes('UPDATE scores')) {
-          dbRow.score = params![0] as number;
-          dbRow.last_decayed_at = params![1] as string;
+          dbRow.score = Math.max(params![0] as number, dbRow.score - (params![1] as number));
+          dbRow.last_decayed_at = params![2] as string;
+          return { rows: [{ score: dbRow.score }], rowCount: 1 };
         }
         return { rows: [], rowCount: 1 };
       });

@@ -34,7 +34,7 @@ jest.mock("@/app/stores/useGamificationStore", () => ({
 }));
 
 jest.mock("@/app/stores/useWalletStore", () => ({
-  useWalletStore: jest.fn(() => undefined),
+  useWalletStore: jest.fn((selector: (state: unknown) => unknown) => selector({})),
   selectWalletAddress: jest.fn(() => "GBD_BORROWER"),
 }));
 

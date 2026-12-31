@@ -2,6 +2,7 @@ import express from 'express';
 import request from 'supertest';
 import { jest } from '@jest/globals';
 import jwt from 'jsonwebtoken';
+import { AppError } from '../errors/AppError.js';
 
 const LENDER_KEY = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
 const ADMIN_KEY = 'GCWEPACYJLN7S3ZUXSVMXZBFKYXSHRGZ6O326HDDPDKBKZPXD45XNHC3';
@@ -62,6 +63,18 @@ jest.unstable_mockModule('../services/sorobanService.js', () => ({
     buildEmergencyWithdrawTx: mockBuildEmergencyWithdrawTx,
     submitSignedTx: mockSubmitSignedTx,
   },
+}));
+
+// Envelope validation is unit-tested in stellarEnvelope.test.ts; the mock keeps
+// the focus here on route authorization while still exercising the wiring.
+const mockParseAndValidateSignedEnvelope = jest.fn();
+mockParseAndValidateSignedEnvelope.mockReturnValue({
+  source: ADMIN_KEY,
+  signatureCount: 1,
+  sequence: '1',
+});
+jest.unstable_mockModule('../utils/stellarEnvelope.js', () => ({
+  parseAndValidateSignedEnvelope: mockParseAndValidateSignedEnvelope,
 }));
 
 const { default: poolRoutes } = await import('../routes/poolRoutes.js');
@@ -158,6 +171,33 @@ describe('pool route authorization', () => {
 
     expect(response.status).toBe(200);
     expect(response.body.success).toBe(true);
+  });
+
+  it('validates the signed envelope against the authenticated wallet on submit', async () => {
+    const response = await request(app)
+      .post('/api/pool/submit')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ signedTxXdr: 'cG9vbC10eA==' });
+
+    expect(response.status).toBe(200);
+    expect(mockParseAndValidateSignedEnvelope).toHaveBeenCalledWith('cG9vbC10eA==', {
+      expectedSource: ADMIN_KEY,
+    });
+    expect(mockSubmitSignedTx).toHaveBeenCalledWith('cG9vbC10eA==');
+  });
+
+  it('rejects the submit with 400 when envelope validation fails', async () => {
+    mockParseAndValidateSignedEnvelope.mockImplementationOnce(() => {
+      throw AppError.validation('Signed XDR must contain at least one signature', 'signedTxXdr');
+    });
+
+    const response = await request(app)
+      .post('/api/pool/submit')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ signedTxXdr: 'cG9vbC10eA==' });
+
+    expect(response.status).toBe(400);
+    expect(mockSubmitSignedTx).not.toHaveBeenCalled();
   });
 
   it('rejects pool writes while paused with the public service-unavailable contract', async () => {

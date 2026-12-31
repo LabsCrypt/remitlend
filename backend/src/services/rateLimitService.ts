@@ -38,6 +38,7 @@ return {currentCount, ttl}
 
   private client: RedisClientType;
   private isConnected = false;
+  private connectPromise: Promise<void> | undefined;
 
   constructor() {
     this.client = createClient({ url: REDIS_URL });
@@ -53,9 +54,19 @@ return {currentCount, ttl}
   }
 
   private async ensureConnected(): Promise<void> {
-    if (!this.isConnected) {
-      await this.client.connect();
+    if (this.isConnected) return;
+
+    if (!this.connectPromise) {
+      this.connectPromise = this.client.connect()
+        .then(() => {
+          this.isConnected = true;
+        })
+        .finally(() => {
+          this.connectPromise = undefined;
+        });
     }
+
+    await this.connectPromise;
   }
 
   /**

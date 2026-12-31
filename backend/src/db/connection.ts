@@ -14,9 +14,13 @@ const idleTimeoutMillis = process.env.DB_IDLE_TIMEOUT_MS
 const connectionTimeoutMillis = process.env.DB_CONN_TIMEOUT_MS
   ? parseInt(process.env.DB_CONN_TIMEOUT_MS, 10)
   : 10000;
-const statementTimeoutMillis = process.env.DB_STATEMENT_TIMEOUT_MS
+const parsedStatementTimeout = process.env.DB_STATEMENT_TIMEOUT_MS
   ? parseInt(process.env.DB_STATEMENT_TIMEOUT_MS, 10)
-  : 30000;
+  : NaN;
+const statementTimeoutMillis =
+  Number.isFinite(parsedStatementTimeout) && parsedStatementTimeout > 0
+    ? parsedStatementTimeout
+    : 30000;
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
@@ -43,7 +47,9 @@ metricsInterval.unref();
 
 // Set statement_timeout on every newly acquired connection
 pool.on('connect', (client) => {
-  client.query(`SET statement_timeout = ${statementTimeoutMillis}`);
+  client.query(`SET statement_timeout = ${statementTimeoutMillis}`).catch((err) => {
+    logger.error('Failed to set statement_timeout on new connection', err);
+  });
 });
 
 // Log idle client errors

@@ -121,6 +121,19 @@ await jest.unstable_mockModule('../services/sorobanService.js', () => ({
   },
 }));
 
+// Envelope validation is unit-tested in stellarEnvelope.test.ts; here the
+// endpoint wiring (validation runs before submission, 400 on rejection) is
+// what matters.
+const mockParseAndValidateSignedEnvelope = jest.fn();
+mockParseAndValidateSignedEnvelope.mockReturnValue({
+  source: TEST_BORROWER,
+  signatureCount: 1,
+  sequence: '1',
+});
+await jest.unstable_mockModule('../utils/stellarEnvelope.js', () => ({
+  parseAndValidateSignedEnvelope: mockParseAndValidateSignedEnvelope,
+}));
+
 await import('../db/connection.js');
 await import('../services/sorobanService.js');
 const { default: app } = await import('../app.js');
@@ -430,7 +443,7 @@ describe('GET /api/loans/:loanId', () => {
           },
         ],
       }) // loan events
-      .mockResolvedValueOnce({ rows: [{ last_indexed_ledger: 25 }] }) // getLatestLedger
+      .mockResolvedValueOnce({ rows: [{ last_ledger: 25 }] }) // getLatestLedger
       .mockResolvedValueOnce({ rows: [] }); // loan_disputes (no open disputes)
 
     const response = await request(app).get('/api/loans/123').set(bearer(TEST_BORROWER));
@@ -472,7 +485,7 @@ describe('GET /api/loans/:loanId', () => {
           },
         ],
       }) // loan events
-      .mockResolvedValueOnce({ rows: [{ last_indexed_ledger: 30 }] }) // getLatestLedger (10 ledgers elapsed)
+      .mockResolvedValueOnce({ rows: [{ last_ledger: 30 }] }) // getLatestLedger (10 ledgers elapsed)
       .mockResolvedValueOnce({ rows: [] }); // loan_disputes (no open disputes)
 
     const response = await request(app).get('/api/loans/123').set(bearer(TEST_BORROWER));
@@ -522,7 +535,7 @@ describe('GET /api/loans/:loanId', () => {
           },
         ],
       }) // loan events
-      .mockResolvedValueOnce({ rows: [{ last_indexed_ledger: 30 }] }) // getLatestLedger
+      .mockResolvedValueOnce({ rows: [{ last_ledger: 30 }] }) // getLatestLedger
       .mockResolvedValueOnce({ rows: [] }); // loan_disputes (no open disputes)
 
     const response = await request(app).get('/api/loans/123').set(bearer(TEST_BORROWER));

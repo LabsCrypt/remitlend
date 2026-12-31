@@ -12,13 +12,11 @@ export function formatDate(
   options: Intl.DateTimeFormatOptions = defaultDateOptions,
 ): string {
   if (!iso) {
-    return INVALID_DATE_FALLBACK;
+    return "—";
   }
-
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) {
-    return INVALID_DATE_FALLBACK;
+    return "—";
   }
-
   return new Intl.DateTimeFormat(locale, options).format(date);
 }

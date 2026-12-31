@@ -65,7 +65,7 @@ interface MockQueryResult {
   fields: unknown[];
 }
 
-const REMITTANCE_ID = 'remit-race-1';
+const REMITTANCE_ID = 'b7e6f9c2-1d3a-4e5b-8f7c-9a0b1c2d3e4f';
 const rows = new Map<string, RemittanceRow>();
 
 const result = (returned: unknown[] = []): MockQueryResult => ({
