@@ -196,6 +196,11 @@ Expected result:
 
 The frontend application responds successfully.
 
+The frontend image's Docker `HEALTHCHECK` (`frontend/Dockerfile`) probes the
+same path, `http://127.0.0.1:3000/`, from inside the container. There is no
+`/api/health` route; `/` redirects to the default locale and the probe follows
+that redirect.
+
 ---
 
 ## Viewing Logs

@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   db:
     image: postgres:16.9-alpine
@@ -28,9 +26,14 @@ services:
       - TRUST_PROXY_HOPS=${TRUST_PROXY_HOPS:-1}
     ports:
       - "3001:3001"
+    # Map form, matching docker-compose.yml: the two files are merged with
+    # `-f docker-compose.yml -f docker-compose.staging.resolved.yml`, and a
+    # list here would clash with the base file's `condition:` entries.
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
     restart: unless-stopped
 
   frontend:
