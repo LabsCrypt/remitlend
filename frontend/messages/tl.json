@@ -365,7 +365,8 @@
     "description": "Ang pinakabagong aktibidad mo sa mga loan, remittance, at pool.",
     "loading": "Naglo-load ng kamakailang aktibidad...",
     "error": "Hindi ma-load ang mga kamakailang transaksyon.",
-    "empty": "Wala pang kamakailang aktibidad."
+    "empty": "Wala pang kamakailang aktibidad.",
+    "signIn": "Mag-sign in para makita ang iyong mga kamakailang transaksyon."
   },
   "Governance": {
     "title": "Governance Console",

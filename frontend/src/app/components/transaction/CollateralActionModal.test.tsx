@@ -8,6 +8,10 @@
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import CollateralActionModal from "./CollateralActionModal";
 
+jest.mock("next-intl", () => ({
+  useTranslations: () => (key: string) => key,
+}));
+
 const baseProps = {
   open: true,
   title: "Deposit collateral",
@@ -142,5 +146,48 @@ describe("CollateralActionModal", () => {
     typeAmount("5");
 
     expect(confirmButton()).toBeDisabled();
+  });
+
+  it("associates a label with the amount input", () => {
+    render(<CollateralActionModal {...baseProps} />);
+
+    expect(screen.getByLabelText("Amount")).toBe(screen.getByPlaceholderText("0.00"));
+  });
+
+  it("resets the amount and error when reopened", async () => {
+    const onSubmit = jest.fn().mockRejectedValue(new Error("User declined signature"));
+    const { rerender } = render(<CollateralActionModal {...baseProps} onSubmit={onSubmit} />);
+
+    typeAmount("10");
+    fireEvent.click(confirmButton());
+    expect(await screen.findByText("User declined signature")).toBeInTheDocument();
+
+    rerender(<CollateralActionModal {...baseProps} open={false} onSubmit={onSubmit} />);
+    rerender(<CollateralActionModal {...baseProps} open onSubmit={onSubmit} />);
+
+    expect(screen.getByPlaceholderText("0.00")).toHaveValue(null);
+    expect(screen.queryByText("User declined signature")).not.toBeInTheDocument();
+  });
+
+  it("does not close via Escape while a submit is in flight", async () => {
+    let finishSubmit!: () => void;
+    const onSubmit = jest.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishSubmit = resolve;
+        }),
+    );
+    const onClose = jest.fn();
+    render(<CollateralActionModal {...baseProps} onSubmit={onSubmit} onClose={onClose} />);
+
+    typeAmount("10");
+    fireEvent.click(confirmButton());
+    await screen.findByRole("button", { name: "Processing..." });
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+
+    finishSubmit();
+    await waitFor(() => expect(confirmButton()).toBeDisabled());
   });
 });

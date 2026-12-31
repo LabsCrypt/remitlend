@@ -365,7 +365,8 @@
     "description": "Tu actividad mas reciente en prestamos, remesas y operaciones del pool.",
     "loading": "Cargando actividad reciente...",
     "error": "No se pudieron cargar las transacciones recientes.",
-    "empty": "Aun no hay actividad reciente."
+    "empty": "Aun no hay actividad reciente.",
+    "signIn": "Inicia sesion para ver tus transacciones recientes."
   },
   "Governance": {
     "title": "Consola de gobernanza",

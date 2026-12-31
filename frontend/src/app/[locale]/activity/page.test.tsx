@@ -106,6 +106,40 @@ describe("ActivityPage", () => {
     expect(screen.getByRole("heading", { name: "Activity" })).toBeInTheDocument();
   });
 
+  it("renders activity when a loan has a malformed createdAt timestamp", () => {
+    useWalletStore.setState({
+      status: "connected",
+      address: "GREMITLENDACTIVITYTEST",
+    });
+
+    jest.mocked(useLoans).mockReturnValue({
+      data: [
+        {
+          id: "42",
+          status: "active",
+          currency: "USD",
+          amount: 250,
+          createdAt: "not-a-date",
+        },
+      ],
+      isLoading: false,
+      isError: false,
+      refetch: jest.fn(),
+    } as unknown as ReturnType<typeof useLoans>);
+    jest.mocked(useRemittances).mockReturnValue({
+      data: [],
+      isLoading: false,
+      isError: false,
+      refetch: jest.fn(),
+    } as unknown as ReturnType<typeof useRemittances>);
+
+    renderPage();
+
+    expect(screen.getByRole("heading", { name: "Activity" })).toBeInTheDocument();
+    expect(screen.getByText("Loan #42 — USD")).toBeInTheDocument();
+    expect(screen.getByText("—")).toBeInTheDocument();
+  });
+
   it("shows error state when loans fetch fails", async () => {
     useWalletStore.setState({
       status: "connected",

@@ -4,6 +4,8 @@ const defaultDateOptions: Intl.DateTimeFormatOptions = {
   day: "numeric",
 };
 
+const INVALID_DATE_FALLBACK = "—";
+
 export function formatDate(
   iso: string,
   locale: string,
